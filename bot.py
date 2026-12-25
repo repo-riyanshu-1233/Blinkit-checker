@@ -1,92 +1,267 @@
 #!/usr/bin/env python3
 """
-Blinkit Hot Wheels stock alert bot - Termux / Mobile Edition.
+Blinkit Hot Wheels stock alert bot.
 
-Lightweight version built for Android Termux (no Chromium/Playwright required
-by default). Checks Blinkit every 3 minutes (180s, configurable) at your delivery
-addresses and notifies you on Telegram and/or Termux:API local notification
-whenever a car newly arrives or comes back in stock.
-
-Optional fallback:
-  If Blinkit blocks lightweight HTTP requests on your network (403/Cloudflare),
-  you can pass browser cookies/headers in config.yaml, install curl_cffi, OR run
-  with --playwright inside proot-distro Ubuntu (if Playwright is installed).
+Checks Blinkit for Hot Wheels at your delivery addresses and sends you an alert
+(Telegram / WhatsApp / phone call) when a car newly arrives or comes back in stock.
+All your personal settings live in config.yaml - see README.md.
 
 Usage:
-  python bot.py                 # run forever (every 3 min by default)
+  python bot.py                 # run forever
   python bot.py --once          # one check of every address, print results, exit
-  python bot.py --once --dump   # same + save raw Blinkit responses to ./dumps
-  python bot.py --test-alert    # send a test notification on enabled channels
-  python bot.py --interval 180  # override poll interval in seconds
-  python bot.py --playwright    # use Playwright browser mode (proot-distro only)
+  python bot.py --once --dump   # same, and save raw Blinkit responses to ./dumps
+  python bot.py --test-alert    # send a test alert on every enabled channel
+  python bot.py --show          # run with a visible browser window (debugging)
+  python bot.py --interval 120  # save & use a new poll interval (seconds)
+  python bot.py --set-interval  # interactively set poll interval in config.yaml
 """
 import argparse
 import asyncio
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
-import shutil
-import signal
-import subprocess
+import select
 import sys
-import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 import requests
 import yaml
-
-try:
-    from bs4 import BeautifulSoup
-except ImportError:
-    BeautifulSoup = None
-
-try:
-    from curl_cffi import requests as cffi_requests
-except ImportError:
-    cffi_requests = None
+from playwright.async_api import async_playwright
 
 HERE = Path(__file__).resolve().parent
+CONFIG_FILE = HERE / "config.yaml"
 STATE_FILE = HERE / "state.json"
 DUMP_DIR = HERE / "dumps"
 BLINKIT = "https://blinkit.com"
 
-DEFAULT_UA = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+MIN_INTERVAL_SECONDS = 30
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+RESET = "\033[0m"
+
+BLOCK_STATUSES = (403, 429, 503)
+STRONG_BLOCK_MARKERS = (
+    "access denied",
+    "you have been blocked",
+    "cf-browser-verification",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "captcha-delivery",
+    "bot protection",
 )
-DESKTOP_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+SOFT_BLOCK_MARKERS = (
+    "too many requests",
+    "rate limit",
+    "enable javascript and cookies",
 )
 
 log = logging.getLogger("hotwheels")
-STOP_REQUESTED = False
 
 
-def _handle_stop(signum, frame):
-    global STOP_REQUESTED
-    STOP_REQUESTED = True
-    log.info("Stop signal received (%s). Exiting cleanly...", signum)
+class RateLimitError(RuntimeError):
+    pass
 
 
-# --------------------------------------------------------------------------
-# Config / state
-# --------------------------------------------------------------------------
-def load_config():
-    path = HERE / "config.yaml"
-    if not path.exists():
-        sys.exit(
-            "config.yaml not found. Copy config.example.yaml to config.yaml and fill it in:\n"
-            "  cp config.example.yaml config.yaml"
+class RuntimeSettings:
+    def __init__(self, interval, jitter):
+        self.interval = max(MIN_INTERVAL_SECONDS, int(interval))
+        self.jitter = max(0, int(jitter))
+        self.lock = asyncio.Lock()
+        self.stop_event = threading.Event()
+        self.rate_limit_alerted = False
+        self.cooldown_until = 0.0
+        self.last_prompt_at = 0.0
+
+
+def format_interval(seconds):
+    mins = seconds / 60.0
+    if float(mins).is_integer():
+        return f"{seconds}s ({int(mins)} min)"
+    return f"{seconds}s ({mins:.1f} min)"
+
+
+def calc_jitter(interval):
+    return min(20, max(5, interval // 6))
+
+
+def _replace_yaml_scalar(text, key, value):
+    pattern = re.compile(rf"^([ \t]*{re.escape(key)}[ \t]*:[ \t]*)([^#\r\n]*?)([ \t]*#.*)?$", re.M)
+    if pattern.search(text):
+        return pattern.sub(lambda m: f"{m.group(1)}{value}{m.group(3) or ''}", text, count=1)
+    suffix = "" if text.endswith("\n") or not text else "\n"
+    return f"{text}{suffix}{key}: {value}\n"
+
+
+def update_config_interval(cfg, new_interval):
+    new_interval = max(MIN_INTERVAL_SECONDS, int(new_interval))
+    new_jitter = calc_jitter(new_interval)
+    raw = CONFIG_FILE.read_text(encoding="utf-8") if CONFIG_FILE.exists() else ""
+    updated = _replace_yaml_scalar(raw, "poll_interval_seconds", new_interval)
+    updated = _replace_yaml_scalar(updated, "jitter_seconds", new_jitter)
+    try:
+        parsed = yaml.safe_load(updated)
+        if not isinstance(parsed, dict):
+            raise ValueError("Invalid YAML after update")
+    except Exception:
+        cfg_copy = dict(cfg)
+        cfg_copy["poll_interval_seconds"] = new_interval
+        cfg_copy["jitter_seconds"] = new_jitter
+        updated = yaml.safe_dump(cfg_copy, sort_keys=False, allow_unicode=True)
+
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(updated, encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)
+    cfg["poll_interval_seconds"] = new_interval
+    cfg["jitter_seconds"] = new_jitter
+    return new_interval, new_jitter
+
+
+def read_line_timeout(timeout_sec, stop_event):
+    deadline = time.time() + timeout_sec
+    while not stop_event.is_set() and time.time() < deadline:
+        remaining = min(0.5, max(0.05, deadline - time.time()))
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], remaining)
+        except (ValueError, OSError):
+            return None
+        if ready:
+            line = sys.stdin.readline()
+            if line == "":
+                return None
+            return line.strip()
+    return None
+
+
+def _prompt_interval_sync(cfg, current_interval, wait_seconds, stop_event, is_rate_limit=True):
+    print("")
+    if is_rate_limit:
+        print(f"{RED}{BOLD}╭────────────────────────────────────────╮{RESET}")
+        print(f"{RED}{BOLD}│{RESET}{YELLOW}{BOLD}    Rate limit! Please increase time    {RESET}{RED}{BOLD}│{RESET}")
+        print(f"{RED}{BOLD}│{RESET}{YELLOW}{BOLD}               intervals.               {RESET}{RED}{BOLD}│{RESET}")
+        print(f"{RED}{BOLD}╰────────────────────────────────────────╯{RESET}")
+    else:
+        print(f"{CYAN}{BOLD}╭────────────────────────────────────────╮{RESET}")
+        print(f"{CYAN}{BOLD}│{RESET}{BOLD}          SET CHECK INTERVAL            {RESET}{CYAN}{BOLD}│{RESET}")
+        print(f"{CYAN}{BOLD}╰────────────────────────────────────────╯{RESET}")
+    print(f"  {CYAN}›{RESET} Current interval: {BOLD}{format_interval(current_interval)}{RESET}", flush=True)
+
+    if not sys.stdin.isatty():
+        print(f"  {DIM}Run 'python bot.py --set-interval' to change interval.{RESET}\n", flush=True)
+        return current_interval, None, False
+
+    deadline = time.time() + wait_seconds if wait_seconds else None
+    while not stop_event.is_set():
+        if deadline is not None:
+            remaining = int(deadline - time.time())
+            if remaining <= 0:
+                print("")
+                log.info("No input received. Keeping current interval: %s", format_interval(current_interval))
+                return current_interval, None, False
+            hint = f"min {MIN_INTERVAL_SECONDS}, Enter to keep, {remaining}s"
+            prompt_timeout = remaining
+        else:
+            hint = f"min {MIN_INTERVAL_SECONDS}, Enter to keep"
+            prompt_timeout = 300
+
+        print(f"{YELLOW}?{RESET} New interval in seconds {DIM}({hint}){RESET}: ", end="", flush=True)
+        raw = read_line_timeout(prompt_timeout, stop_event)
+        if stop_event.is_set():
+            return current_interval, None, False
+        if raw is None:
+            print("")
+            log.info("No input received. Keeping current interval: %s", format_interval(current_interval))
+            return current_interval, None, False
+        if raw == "" or raw.lower() in ("n", "no"):
+            log.info("Keeping current interval: %s", format_interval(current_interval))
+            return current_interval, None, False
+        try:
+            new_val = int(raw)
+        except ValueError:
+            print(f"  {RED}!{RESET} Enter a valid number in seconds (e.g. 90, 120, 300).", flush=True)
+            continue
+        if new_val < MIN_INTERVAL_SECONDS:
+            print(f"  {RED}!{RESET} Minimum allowed interval is {MIN_INTERVAL_SECONDS} seconds.", flush=True)
+            continue
+        saved_interval, saved_jitter = update_config_interval(cfg, new_val)
+        print(f"  {GREEN}✓{RESET} Interval updated to {BOLD}{format_interval(saved_interval)}{RESET} (jitter 0..{saved_jitter}s) and saved.", flush=True)
+        if is_rate_limit and saved_interval <= current_interval:
+            print(f"  {YELLOW}!{RESET} Tip: Set higher than {current_interval}s if rate limit continues.", flush=True)
+        print("", flush=True)
+        return saved_interval, saved_jitter, True
+
+    return current_interval, None, False
+
+
+async def handle_rate_limit(cfg, settings, addr_name, err_msg, once=False):
+    async with settings.lock:
+        now = time.time()
+        if not once and settings.last_prompt_at and (now - settings.last_prompt_at) < 45:
+            return
+        settings.last_prompt_at = now
+        log.warning("[%s] Rate limit! Please increase time intervals. (%s)", addr_name, err_msg)
+
+        if not settings.rate_limit_alerted:
+            settings.rate_limit_alerted = True
+            send_alerts(
+                cfg,
+                "Blinkit Bot Rate Limit",
+                [
+                    "Rate limit! Please increase time intervals.",
+                    f"Address: {addr_name}",
+                    f"Current interval: {format_interval(settings.interval)}",
+                    f"Error: {err_msg}",
+                ],
+                call=False,
+            )
+
+        loop = asyncio.get_running_loop()
+        new_interval, new_jitter, updated = await loop.run_in_executor(
+            None,
+            _prompt_interval_sync,
+            cfg,
+            settings.interval,
+            60,
+            settings.stop_event,
+            True,
         )
-    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    problems = []
+        if updated:
+            settings.interval = new_interval
+            settings.jitter = new_jitter
+            settings.rate_limit_alerted = False
+            cooldown = new_interval
+        else:
+            cooldown = max(settings.interval, 300)
+        settings.cooldown_until = time.time() + cooldown
+        if not once:
+            log.info("All addresses paused for %ds (%s cooldown).", cooldown, "new interval" if updated else "rate-limit")
 
+
+def check_block_text(text, has_products=False):
+    low = (text or "").lower()
+    for m in STRONG_BLOCK_MARKERS:
+        if m in low:
+            return m
+    if not has_products or len(low) < 1500:
+        for m in SOFT_BLOCK_MARKERS:
+            if m in low:
+                return m
+    return None
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        sys.exit("config.yaml not found. Copy config.example.yaml to config.yaml and fill it in.")
+    cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
+    problems = []
     addrs = cfg.get("addresses") or []
     if not addrs:
         problems.append("add at least one address under 'addresses:'")
@@ -98,24 +273,13 @@ def load_config():
             continue
         if lat == 0 or lon == 0:
             problems.append(f"address '{a.get('name')}' still has placeholder coordinates (0, 0)")
-
     al = cfg.get("alerts") or {}
-    enabled_channels = [
-        c for c in ("telegram", "termux", "twilio", "callmebot")
-        if (al.get(c) or {}).get("enabled")
-    ]
-    if not enabled_channels:
-        problems.append(
-            "turn on at least one alert channel under 'alerts:' (telegram or termux)"
-        )
-
+    if not any((al.get(c) or {}).get("enabled") for c in ("telegram", "twilio", "callmebot")):
+        problems.append("turn on at least one alert channel under 'alerts:' (Telegram is easiest)")
     tg = al.get("telegram") or {}
-    if tg.get("enabled") and (
-        not tg.get("bot_token") or "PASTE" in str(tg.get("bot_token"))
-        or not tg.get("chat_id") or "PASTE" in str(tg.get("chat_id"))
-    ):
+    if tg.get("enabled") and (not tg.get("bot_token") or "PASTE" in str(tg.get("bot_token"))
+                              or not tg.get("chat_id") or "PASTE" in str(tg.get("chat_id"))):
         problems.append("Telegram is enabled but bot_token / chat_id are not filled in")
-
     if problems:
         sys.exit("config.yaml needs fixing:\n  - " + "\n  - ".join(problems))
     return cfg
@@ -125,38 +289,20 @@ def load_state():
     if STATE_FILE.exists():
         try:
             return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception as e:
-            log.warning("Could not read state.json (%s); starting fresh", e)
+        except Exception:
+            pass
     return {}
 
 
 def save_state(state):
-    """Atomic write so state.json never corrupts if Android kills Termux."""
-    data = json.dumps(state, indent=2, ensure_ascii=False)
-    fd, tmp_path = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=str(STATE_FILE.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, STATE_FILE)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-# --------------------------------------------------------------------------
-# Product extraction (JSON + embedded HTML + rendered DOM fallback)
-# --------------------------------------------------------------------------
 NAME_KEYS = ("name", "display_name", "product_name", "title")
 ID_KEYS = ("product_id", "prid", "identity", "id", "pid")
 
 
 def _text(v):
-    """Blinkit often wraps strings as {'text': '...'}."""
     if isinstance(v, str):
         return v
     if isinstance(v, dict):
@@ -170,16 +316,15 @@ def _ident(d):
     for k in ID_KEYS:
         v = d.get(k)
         if isinstance(v, (int, str)) and str(v).strip():
-            return str(v).strip()
+            return str(v)
         if isinstance(v, dict):
             inner = v.get("id") or v.get("product_id")
             if inner:
-                return str(inner).strip()
+                return str(inner)
     return None
 
 
 def _in_stock(d):
-    """Return True/False if dict explicitly indicates stock, else None."""
     for k in ("inventory", "available_quantity", "quantity_available", "max_allowed_quantity"):
         v = d.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -192,60 +337,25 @@ def _in_stock(d):
         v = d.get(k)
         if isinstance(v, bool):
             return v
-    v = d.get("product_state") or d.get("state") or d.get("stock_status") or d.get("availability")
+    v = d.get("product_state") or d.get("state") or d.get("stock_status")
     if isinstance(v, str):
-        vl = v.lower()
-        if "out" in vl or "sold" in vl or "unavailable" in vl or "coming" in vl or "outofstock" in vl:
+        v = v.lower()
+        if "out" in v or "sold" in v or "unavailable" in v or "coming" in v:
             return False
-        if "avail" in vl or "in_stock" in vl or "instock" in vl:
+        if "avail" in v or "in_stock" in v:
             return True
-    return None
-
-
-def _deep_in_stock(obj, depth=0):
-    stock = _in_stock(obj)
-    if stock is not None or depth >= 3:
-        return stock
-    for v in obj.values():
-        if isinstance(v, dict):
-            stock = _deep_in_stock(v, depth + 1)
-            if stock is not None:
-                return stock
     return None
 
 
 def _price(d):
     for k in ("price", "normal_price", "offer_price", "selling_price", "mrp"):
-        val = d.get(k)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            p = f"₹{int(val) if float(val).is_integer() else val}"
-            return p
-        t = _text(val)
+        t = _text(d.get(k)) if not isinstance(d.get(k), (int, float)) else str(d.get(k))
         if t:
-            t = t.strip()
-            if re.fullmatch(r"\d+(\.\d+)?", t):
-                return f"₹{t}"
             return t
-    offers = d.get("offers")
-    if isinstance(offers, dict) and offers.get("price") is not None:
-        return f"₹{offers['price']}"
-    return ""
-
-
-def _product_url(d, pid):
-    for k in ("deeplink", "url", "product_url", "canonical_url"):
-        v = d.get(k)
-        if isinstance(v, str) and v.startswith("http"):
-            return v
-        if isinstance(v, str) and v.startswith("/prn/"):
-            return BLINKIT + v
-    if pid and pid.isdigit() and len(pid) >= 4:
-        return f"{BLINKIT}/prn/product/prid/{pid}"
     return ""
 
 
 def extract_products(obj, terms, out):
-    """Walk any JSON tree and collect Hot Wheels product dicts."""
     if isinstance(obj, dict):
         name = None
         for k in NAME_KEYS:
@@ -254,22 +364,16 @@ def extract_products(obj, terms, out):
                 break
         pid = _ident(obj)
         if name and pid and any(t in name.lower() for t in terms):
-            stock = _deep_in_stock(obj)
+            stock = _in_stock(obj)
+            if stock is None:
+                for v in obj.values():
+                    if isinstance(v, dict):
+                        stock = _in_stock(v)
+                        if stock is not None:
+                            break
             prev = out.get(pid)
-            price = _price(obj)
             if prev is None or (prev["in_stock"] is None and stock is not None):
-                rec = {
-                    "id": pid,
-                    "name": name.strip(),
-                    "in_stock": stock,
-                    "price": price or (prev.get("price", "") if prev else ""),
-                }
-                url = _product_url(obj, pid)
-                if url:
-                    rec["url"] = url
-                out[pid] = rec
-            elif prev and not prev.get("price") and price:
-                prev["price"] = price
+                out[pid] = {"id": pid, "name": name.strip(), "in_stock": stock, "price": _price(obj)}
         for v in obj.values():
             extract_products(v, terms, out)
     elif isinstance(obj, list):
@@ -277,393 +381,6 @@ def extract_products(obj, terms, out):
             extract_products(v, terms, out)
 
 
-def extract_json_blobs_from_html(html):
-    """Pull JSON payloads embedded inside <script> tags (Next.js, LD+JSON, state blobs)."""
-    blobs = []
-    if not html:
-        return blobs
-
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(html, "html.parser")
-        for script in soup.find_all("script"):
-            txt = (script.string or script.get_text() or "").strip()
-            if not txt:
-                continue
-            sid = (script.get("id") or "").lower()
-            stype = (script.get("type") or "").lower()
-            if sid == "__next_data__" or "json" in stype:
-                try:
-                    blobs.append(json.loads(txt))
-                except Exception:
-                    pass
-                continue
-            for m in re.finditer(
-                r"(?:window\.__[A-Z0-9_]+__|self\.__next_f\.push)\s*=\s*(\{.*?\})\s*;?\s*$",
-                txt,
-                re.DOTALL,
-            ):
-                try:
-                    blobs.append(json.loads(m.group(1)))
-                except Exception:
-                    pass
-            # Also try __INITIAL_STATE__ style assignment anywhere in script
-            if "hot wheel" in txt.lower() or "hotwheel" in txt.lower():
-                m_state = re.search(r"window\.[A-Za-z0-9_]+\s*=\s*(\{.*\})\s*;?", txt, re.DOTALL)
-                if m_state:
-                    try:
-                        blobs.append(json.loads(m_state.group(1)))
-                    except Exception:
-                        pass
-    else:
-        seen_raw = set()
-        for pat in (
-            r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-            r'<script[^>]+type=["\']application/(?:ld\+)?json["\'][^>]*>(.*?)</script>',
-        ):
-            for m in re.finditer(pat, html, re.IGNORECASE | re.DOTALL):
-                raw_txt = m.group(1).strip()
-                if raw_txt in seen_raw:
-                    continue
-                seen_raw.add(raw_txt)
-                try:
-                    blobs.append(json.loads(raw_txt))
-                except Exception:
-                    pass
-    return blobs
-
-
-def parse_dom_html(html, terms):
-    """Pure-Python equivalent of DOM_SCRAPE_JS for HTML pages."""
-    if not html or BeautifulSoup is None:
-        return []
-    soup = BeautifulSoup(html, "html.parser")
-    res = []
-    seen = set()
-    for tag in soup.find_all(["div", "a", "span", "h2", "h3", "h4"]):
-        direct = " ".join(
-            str(c).strip() for c in tag.contents if isinstance(c, str) and str(c).strip()
-        ).strip()
-        if not direct or len(direct) > 300:
-            continue
-        low = direct.lower()
-        if not any(t in low for t in terms):
-            continue
-        card = tag
-        found_card = None
-        for _ in range(8):
-            if card is None or card.name in ("body", "html", "[document]"):
-                break
-            ct = card.get_text(" ", strip=True)
-            if (
-                re.search(r"\bADD\b", ct)
-                or re.search(r"out of stock|coming soon|sold out|notify", ct, re.I)
-            ):
-                found_card = card
-                break
-            card = card.parent
-        if found_card is None:
-            continue
-        ct = found_card.get_text(" ", strip=True)
-        name_line = next(
-            (ln.strip() for ln in direct.splitlines() if any(t in ln.lower() for t in terms)),
-            direct,
-        )
-        norm = name_line.lower()
-        if norm in seen:
-            continue
-        seen.add(norm)
-        oos = bool(re.search(r"out of stock|notify me|sold out|coming soon", ct, re.I))
-        add = bool(re.search(r"\bADD\b", ct))
-        pm = re.search(r"₹\s?\d[\d,]*", ct)
-        href = ""
-        link = found_card if found_card.name == "a" else found_card.find("a", href=re.compile(r"/prn/"))
-        if link and link.get("href"):
-            href = link["href"] if link["href"].startswith("http") else BLINKIT + link["href"]
-        item = {
-            "name": name_line,
-            "in_stock": False if oos else (True if add else None),
-            "price": pm.group(0) if pm else "",
-        }
-        if href:
-            item["url"] = href
-        res.append(item)
-    return res
-
-
-def parse_product_page_html(html):
-    """Pure-Python equivalent of PRODUCT_PAGE_JS."""
-    if not html:
-        return {"name": "", "in_stock": None, "price": ""}
-    if BeautifulSoup is not None:
-        soup = BeautifulSoup(html, "html.parser")
-        h1 = soup.find("h1")
-        name = h1.get_text(" ", strip=True) if h1 else ""
-        body = soup.get_text("\n", strip=True)
-    else:
-        hm = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.I | re.S)
-        name = re.sub(r"<[^>]+>", " ", hm.group(1)).strip() if hm else ""
-        body = re.sub(r"<[^>]+>", " ", html)
-    start = body.find(name) if name else 0
-    if start < 0:
-        start = 0
-    end = body.lower().find("why shop from blinkit", start)
-    if end < 0:
-        end = start + 800
-    seg = body[start:end]
-    oos = bool(re.search(r"coming soon|out of stock|notify me|sold out|currently unavailable", seg, re.I))
-    add = bool(re.search(r"add to cart|\bADD\b", seg, re.I))
-    pm = re.search(r"₹\s?\d[\d,]*", seg)
-    return {
-        "name": name,
-        "in_stock": False if oos else (True if add else None),
-        "price": pm.group(0) if pm else "",
-    }
-
-
-def is_blocked_response(status_code, text):
-    if status_code in (403, 429, 503):
-        low = (text or "")[:3000].lower()
-        if status_code == 403 or "cloudflare" in low or "access denied" in low or "just a moment" in low or "blocked" in low:
-            return True
-    low = (text or "")[:3000].lower()
-    if any(
-        marker in low
-        for marker in (
-            "access denied",
-            "you have been blocked",
-            "cf-browser-verification",
-            "enable javascript and cookies to continue",
-            "just a moment...",
-        )
-    ):
-        return True
-    return False
-
-
-# --------------------------------------------------------------------------
-# Lightweight Mobile HTTP Checker (Termux default)
-# --------------------------------------------------------------------------
-class HttpChecker:
-    def __init__(self, cfg, dump=False):
-        self.cfg = cfg
-        self.dump = dump
-        self.terms = [t.lower() for t in cfg.get("must_contain", ["hot wheels", "hotwheels"])]
-        self.mode = str(cfg.get("http_client", "auto")).lower()
-        self.timeout = int(cfg.get("request_timeout_seconds", 25))
-        self.custom_headers = cfg.get("custom_headers") or {}
-        self.raw_cookie = str(cfg.get("raw_cookie") or "").strip()
-        self.api_urls = cfg.get("search_api_urls") or [
-            f"{BLINKIT}/v1/layout/search?q={{q}}&search_type=type_to_search",
-            f"{BLINKIT}/v6/search/products?q={{q}}&start=0&size=40",
-        ]
-        self.curl_bin = shutil.which("curl")
-        self.has_cffi = cffi_requests is not None
-        self.session = None
-        if self.mode in ("auto", "curl_cffi") and self.has_cffi:
-            self.session_kind = "curl_cffi"
-            self.session = cffi_requests.Session(impersonate="chrome")
-        elif self.mode == "curl" and self.curl_bin:
-            self.session_kind = "curl"
-        else:
-            self.session_kind = "requests"
-            self.session = requests.Session()
-        log.info("HTTP client ready: %s (curl_cffi=%s, curl=%s, bs4=%s)",
-                 self.session_kind, self.has_cffi, bool(self.curl_bin), BeautifulSoup is not None)
-
-    def _build_headers(self, lat, lon, accept_json=False):
-        headers = {
-            "User-Agent": str(self.cfg.get("user_agent") or DEFAULT_UA),
-            "Accept": (
-                "application/json, text/plain, */*"
-                if accept_json
-                else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            ),
-            "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8",
-            "Referer": f"{BLINKIT}/",
-            "lat": lat,
-            "lon": lon,
-            "app_client": "consumer_web",
-        }
-        cookie_parts = [f"gr_1_lat={lat}", f"gr_1_lon={lon}", "gr_1_locality=1"]
-        if self.raw_cookie:
-            cookie_parts.append(self.raw_cookie)
-        headers["Cookie"] = "; ".join(cookie_parts)
-        for k, v in self.custom_headers.items():
-            if v is not None and str(v).strip():
-                headers[str(k)] = str(v)
-        return headers
-
-    def _fetch_curl_cli(self, url, headers, method="GET", json_body=None):
-        cmd = [
-            self.curl_bin, "-sS", "-L", "--max-time", str(self.timeout),
-            "-w", "\n__HTTP_CODE__:%{http_code}",
-            "-X", method,
-        ]
-        for k, v in headers.items():
-            cmd.extend(["-H", f"{k}: {v}"])
-        if json_body is not None:
-            cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(json_body)])
-        cmd.append(url)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout + 10)
-        out = proc.stdout or ""
-        if "__HTTP_CODE__:" in out:
-            body, code_str = out.rsplit("__HTTP_CODE__:", 1)
-            try:
-                status = int(code_str.strip())
-            except ValueError:
-                status = 0
-        else:
-            body, status = out, 0
-        return status, body
-
-    def _fetch(self, url, lat, lon, accept_json=False, method="GET", json_body=None):
-        headers = self._build_headers(lat, lon, accept_json=accept_json)
-
-        if self.session_kind == "curl":
-            return self._fetch_curl_cli(url, headers, method=method, json_body=json_body)
-
-        try:
-            if method == "POST":
-                resp = self.session.post(url, headers=headers, json=json_body, timeout=self.timeout)
-            else:
-                resp = self.session.get(url, headers=headers, timeout=self.timeout)
-            status, body = resp.status_code, resp.text
-        except Exception as e:
-            if self.mode == "auto" and self.curl_bin:
-                log.debug("Primary client failed (%s); trying curl fallback", e)
-                return self._fetch_curl_cli(url, headers, method=method, json_body=json_body)
-            raise
-
-        # If plain requests hit Cloudflare/403 in auto mode, retry once via curl CLI if present
-        if (
-            self.mode == "auto"
-            and self.session_kind == "requests"
-            and self.curl_bin
-            and is_blocked_response(status, body)
-        ):
-            log.debug("requests blocked (%s); trying system curl fallback", status)
-            status2, body2 = self._fetch_curl_cli(url, headers, method=method, json_body=json_body)
-            if status2 and not is_blocked_response(status2, body2):
-                return status2, body2
-        return status, body
-
-    def _merge_dom(self, dom_items, products):
-        for item in dom_items:
-            key = "dom:" + item["name"].lower()
-            existing = next(
-                (p for p in products.values() if p["name"].lower() == item["name"].lower()),
-                None,
-            )
-            if existing is None:
-                products[key] = {"id": key, **item}
-            else:
-                if existing["in_stock"] is None and item.get("in_stock") is not None:
-                    existing["in_stock"] = item["in_stock"]
-                if not existing.get("price") and item.get("price"):
-                    existing["price"] = item["price"]
-                if not existing.get("url") and item.get("url"):
-                    existing["url"] = item["url"]
-
-    def check_address(self, addr):
-        lat, lon = str(addr["lat"]), str(addr["lon"])
-        products = {}
-        raw_dump = []
-        blocked_hits = 0
-
-        for q in self.cfg.get("search_queries", ["hot wheels"]):
-            encoded_q = quote(q)
-            # 1) Try lightweight JSON search API endpoints directly
-            for tmpl in self.api_urls:
-                api_url = tmpl.replace("{q}", encoded_q).replace("{lat}", lat).replace("{lon}", lon)
-                methods = [("GET", None)]
-                if "/layout/search" in api_url:
-                    methods.append(("POST", {"q": q, "search_type": "type_to_search"}))
-                for method, payload in methods:
-                    try:
-                        status, text = self._fetch(
-                            api_url, lat, lon, accept_json=True, method=method, json_body=payload
-                        )
-                    except Exception as e:
-                        log.debug("[%s] API %s failed: %s", addr["name"], api_url, e)
-                        continue
-                    raw_dump.append({
-                        "url": api_url, "method": method, "status": status, "body": text[:200000]
-                    })
-                    if is_blocked_response(status, text):
-                        blocked_hits += 1
-                        continue
-                    if status == 200 and text.lstrip().startswith(("{", "[")):
-                        try:
-                            data = json.loads(text)
-                            extract_products(data, self.terms, products)
-                        except Exception:
-                            pass
-                        break  # GET succeeded; skip POST duplicate
-
-            # 2) Fetch search web page HTML (extract embedded JSON + DOM fallback)
-            page_url = f"{BLINKIT}/s/?q={encoded_q}"
-            status, html = self._fetch(page_url, lat, lon, accept_json=False)
-            raw_dump.append({"url": page_url, "method": "GET", "status": status, "body": html[:250000]})
-            if is_blocked_response(status, html):
-                blocked_hits += 1
-            elif status == 200 and html:
-                for blob in extract_json_blobs_from_html(html):
-                    extract_products(blob, self.terms, products)
-                self._merge_dom(parse_dom_html(html, self.terms), products)
-                low_html = html.lower()
-                if "not serviceable" in low_html or "currently unavailable in your area" in low_html:
-                    log.warning("[%s] Blinkit says this location may not be serviceable right now", addr["name"])
-
-        # 3) Specific watched product URLs
-        for url in self.cfg.get("watch_urls") or []:
-            status, html = self._fetch(url, lat, lon, accept_json=False)
-            raw_dump.append({"url": url, "method": "GET", "status": status, "body": html[:250000]})
-            if is_blocked_response(status, html):
-                blocked_hits += 1
-                raise RuntimeError(
-                    "Blinkit blocked this request (HTTP %s / Cloudflare challenge). "
-                    "Add raw_cookie in config.yaml, install curl_cffi, or use --playwright." % status
-                )
-            if status == 200 and html:
-                found_json = {}
-                for blob in extract_json_blobs_from_html(html):
-                    extract_products(blob, self.terms, found_json)
-                info = parse_product_page_html(html)
-                if not info["name"]:
-                    if found_json:
-                        first_j = next(iter(found_json.values()))
-                        info["name"] = first_j.get("name", "")
-                        if info["in_stock"] is None:
-                            info["in_stock"] = first_j.get("in_stock")
-                        if not info["price"]:
-                            info["price"] = first_j.get("price", "")
-                if not info["name"]:
-                    slug = re.search(r"/prn/([^/]+)/", url)
-                    info["name"] = slug.group(1).replace("-", " ").title() if slug else url
-                key = "url:" + url
-                products[key] = {"id": key, "watched": True, "url": url, **info}
-
-        if self.dump:
-            DUMP_DIR.mkdir(exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            safe = re.sub(r"\W+", "_", addr["name"])
-            (DUMP_DIR / f"{stamp}_{safe}.json").write_text(
-                json.dumps(raw_dump, indent=1, ensure_ascii=False)[:10_000_000],
-                encoding="utf-8",
-            )
-            log.info("[%s] Saved dump to %s", addr["name"], DUMP_DIR / f"{stamp}_{safe}.json")
-
-        if not products and blocked_hits > 0:
-            raise RuntimeError(
-                "Blinkit blocked HTTP request (403/Cloudflare). "
-                "See README: copy browser cookie to config.yaml OR use curl_cffi / --playwright."
-            )
-        return products
-
-
-# --------------------------------------------------------------------------
-# Optional Playwright fallback (for proot-distro Ubuntu on Termux / PC)
-# --------------------------------------------------------------------------
 DOM_SCRAPE_JS = r"""
 (terms) => {
   const res = [];
@@ -671,18 +388,20 @@ DOM_SCRAPE_JS = r"""
   const nodes = Array.from(document.querySelectorAll('div, a'));
   for (const n of nodes) {
     const own = Array.from(n.childNodes).filter(c => c.nodeType === 3).map(c => c.textContent).join(' ').trim();
-    if (!own || own.length > 300) continue;
-    const low = own.toLowerCase();
+    if (!own) continue;
+    const t = own;
+    if (t.length > 300) continue;
+    const low = t.toLowerCase();
     if (!terms.some(x => low.includes(x))) continue;
     let card = n, hops = 0;
     while (card && hops < 8) {
       const ct = (card.innerText || '');
-      if (/\bADD\b/.test(ct) || /out of stock|coming soon|notify/i.test(ct)) break;
+      if (/\bADD\b/.test(ct) || /out of stock|coming soon/i.test(ct) || /notify/i.test(ct)) break;
       card = card.parentElement; hops++;
     }
     if (!card) continue;
     const ct = card.innerText || '';
-    const nameLine = own.split('\n').find(l => terms.some(x => l.toLowerCase().includes(x))) || own;
+    const nameLine = t.split('\n').find(l => terms.some(x => l.toLowerCase().includes(x))) || t;
     if (seen.has(nameLine)) continue;
     seen.add(nameLine);
     const oos = /out of stock|notify me|sold out|coming soon/i.test(ct);
@@ -693,6 +412,7 @@ DOM_SCRAPE_JS = r"""
   return res;
 }
 """
+
 
 PRODUCT_PAGE_JS = r"""
 () => {
@@ -712,25 +432,19 @@ PRODUCT_PAGE_JS = r"""
 """
 
 
-class PlaywrightChecker:
-    def __init__(self, cfg, dump=False):
+class Checker:
+    def __init__(self, cfg, headless=True, dump=False):
         self.cfg = cfg
+        self.headless = headless
         self.dump = dump
         self.terms = [t.lower() for t in cfg.get("must_contain", ["hot wheels", "hotwheels"])]
         self.pw = self.browser = None
 
     async def start(self):
-        try:
-            from playwright.async_api import async_playwright
-        except ImportError:
-            sys.exit(
-                "Playwright is not installed. Run without --playwright on Termux, "
-                "or install Playwright inside proot-distro Ubuntu."
-            )
         self.pw = await async_playwright().start()
         self.browser = await self.pw.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            headless=self.headless,
+            args=["--disable-blink-features=AutomationControlled"],
         )
 
     async def stop(self):
@@ -742,7 +456,8 @@ class PlaywrightChecker:
     async def check_address(self, addr):
         lat, lon = str(addr["lat"]), str(addr["lon"])
         ctx = await self.browser.new_context(
-            user_agent=str(self.cfg.get("user_agent") or DESKTOP_UA),
+            user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
             locale="en-IN",
             timezone_id="Asia/Kolkata",
             geolocation={"latitude": float(lat), "longitude": float(lon)},
@@ -765,13 +480,21 @@ class PlaywrightChecker:
             await route.continue_(headers=h)
 
         await ctx.route(re.compile(r"blinkit\.com/v\d+/"), add_loc_headers)
+
         products = {}
         raw = []
+        block_hits = []
         page = await ctx.new_page()
 
         async def on_response(resp):
             url = resp.url
-            if "blinkit.com" not in url or "/v" not in url:
+            if "blinkit.com" not in url:
+                return
+            is_api = bool(re.search(r"/v\d+/", url))
+            is_doc = resp.request.resource_type == "document"
+            if resp.status in BLOCK_STATUSES and (is_api or is_doc):
+                block_hits.append((resp.status, url[:120]))
+            if not is_api:
                 return
             if "json" not in (resp.headers.get("content-type") or ""):
                 return
@@ -783,9 +506,12 @@ class PlaywrightChecker:
             extract_products(data, self.terms, products)
 
         page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
+
         try:
             for q in self.cfg.get("search_queries", ["hot wheels"]):
-                await page.goto(f"{BLINKIT}/s/?q={quote(q)}", wait_until="domcontentloaded", timeout=45000)
+                resp = await page.goto(f"{BLINKIT}/s/?q={quote(q)}", wait_until="domcontentloaded", timeout=45000)
+                if resp and resp.status in BLOCK_STATUSES:
+                    raise RateLimitError(f"HTTP {resp.status} on search page")
                 await page.wait_for_timeout(3500)
                 last_h, same = 0, 0
                 for _ in range(15):
@@ -796,6 +522,7 @@ class PlaywrightChecker:
                     if same >= 2:
                         break
                     last_h = h
+
             dom = await page.evaluate(DOM_SCRAPE_JS, self.terms)
             for item in dom:
                 key = "dom:" + item["name"].lower()
@@ -805,34 +532,46 @@ class PlaywrightChecker:
                     for p in products.values():
                         if p["name"].lower() == item["name"].lower() and p["in_stock"] is None:
                             p["in_stock"] = item["in_stock"]
+
             for url in self.cfg.get("watch_urls") or []:
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                if resp and resp.status in BLOCK_STATUSES:
+                    raise RateLimitError(f"HTTP {resp.status} on watch link")
                 await page.wait_for_timeout(3000)
                 info = await page.evaluate(PRODUCT_PAGE_JS)
+                body = (await page.inner_text("body"))[:2500]
+                marker = check_block_text(body, has_products=bool(info["name"]))
+                if marker:
+                    raise RateLimitError(f"Blocked on watch link ({marker})")
                 if not info["name"]:
                     slug = re.search(r"/prn/([^/]+)/", url)
                     info["name"] = slug.group(1).replace("-", " ").title() if slug else url
                 key = "url:" + url
                 products[key] = {"id": key, "watched": True, "url": url, **info}
-            text = (await page.inner_text("body"))[:2000].lower()
-            if "access denied" in text or "you have been blocked" in text:
-                raise RuntimeError("Blinkit blocked this request (access denied page).")
+
+            text = (await page.inner_text("body"))[:2500]
+            marker = check_block_text(text, has_products=bool(products))
+            if marker:
+                raise RateLimitError(f"Blocked by Blinkit ({marker})")
+            if any(status == 429 for status, _ in block_hits):
+                hit = next((s, u) for s, u in block_hits if s == 429)
+                raise RateLimitError(f"HTTP {hit[0]} on {hit[1]}")
+            if block_hits and not products:
+                s, u = block_hits[0]
+                raise RateLimitError(f"HTTP {s} on {u}")
+            if "not serviceable" in text.lower() or "currently unavailable in your area" in text.lower():
+                log.warning("[%s] Blinkit says this location may not be serviceable right now", addr["name"])
         finally:
             if self.dump:
                 DUMP_DIR.mkdir(exist_ok=True)
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 safe = re.sub(r"\W+", "_", addr["name"])
-                (DUMP_DIR / f"{stamp}_{safe}.json").write_text(
-                    json.dumps(raw, indent=1, ensure_ascii=False)[:15_000_000],
-                    encoding="utf-8",
-                )
+                (DUMP_DIR / f"{stamp}_{safe}.json").write_text(json.dumps(raw, indent=1)[:20_000_000], encoding="utf-8")
+                await page.screenshot(path=str(DUMP_DIR / f"{stamp}_{safe}.png"), full_page=True)
             await ctx.close()
         return products
 
 
-# --------------------------------------------------------------------------
-# Alerts (Telegram + Termux:API local notification + Twilio + CallMeBot)
-# --------------------------------------------------------------------------
 def send_alerts(cfg, title, lines, call=True):
     a = cfg.get("alerts", {})
     body = title + "\n" + "\n".join(lines)
@@ -841,11 +580,7 @@ def send_alerts(cfg, title, lines, call=True):
     tg = a.get("telegram", {})
     if tg.get("enabled"):
         url = f"https://api.telegram.org/bot{tg['bot_token']}/sendMessage"
-        data = {
-            "chat_id": tg["chat_id"],
-            "text": body[:4000],
-            "disable_web_page_preview": "true",
-        }
+        data = {"chat_id": tg["chat_id"], "text": body, "disable_web_page_preview": "true"}
         for attempt in (1, 2, 3):
             try:
                 r = requests.post(url, data=data, timeout=(10, 60))
@@ -861,77 +596,43 @@ def send_alerts(cfg, title, lines, call=True):
                 log.error("Telegram failed (try %d/3): %s", attempt, e)
                 time.sleep(5)
 
-    tx = a.get("termux", {})
-    if tx.get("enabled"):
-        if shutil.which("termux-notification"):
-            try:
-                short_content = "\n".join(lines[:5])[:500]
-                cmd = [
-                    "termux-notification",
-                    "--title", title[:80],
-                    "--content", short_content or title,
-                    "--priority", "high",
-                    "--sound",
-                    "--vibrate", "300,200,300",
-                    "--id", str(int(time.time()) % 100000),
-                ]
-                subprocess.run(cmd, timeout=10, check=True)
-                ok_any = True
-                log.info("Termux notification sent")
-            except Exception as e:
-                log.error("Termux notification failed: %s", e)
-        else:
-            log.warning("termux-notification not found (install Termux:API app + 'pkg install termux-api')")
-
     tw = a.get("twilio", {})
     if tw.get("enabled"):
         auth = (tw["account_sid"], tw["auth_token"])
         base = f"https://api.twilio.com/2010-04-01/Accounts/{tw['account_sid']}"
         if tw.get("whatsapp"):
             try:
-                r = requests.post(
-                    f"{base}/Messages.json",
-                    auth=auth,
-                    timeout=15,
-                    data={
-                        "From": tw["whatsapp_from"],
-                        "To": "whatsapp:" + tw["your_number"],
-                        "Body": body[:1500],
-                    },
-                )
+                r = requests.post(f"{base}/Messages.json", auth=auth, timeout=15, data={
+                    "From": tw["whatsapp_from"],
+                    "To": "whatsapp:" + tw["your_number"],
+                    "Body": body[:1500],
+                })
                 r.raise_for_status()
                 ok_any = True
                 log.info("Twilio WhatsApp sent")
             except Exception as e:
-                log.error("Twilio WhatsApp failed: %s", e)
+                log.error("Twilio WhatsApp failed: %s %s", e, getattr(e, "response", None) and e.response.text)
         if tw.get("call") and call:
             try:
                 say = title.replace("&", "and")
-                twiml = (
-                    f'<Response><Say voice="alice" language="en-IN">{say}. '
-                    f'Open Blinkit now.</Say><Pause length="1"/>'
-                    f'<Say voice="alice" language="en-IN">{say}. Open Blinkit now.</Say></Response>'
-                )
-                r = requests.post(
-                    f"{base}/Calls.json",
-                    auth=auth,
-                    timeout=15,
-                    data={"From": tw["call_from"], "To": tw["your_number"], "Twiml": twiml},
-                )
+                twiml = (f'<Response><Say voice="alice" language="en-IN">{say}. '
+                         f'Open Blinkit now.</Say><Pause length="1"/>'
+                         f'<Say voice="alice" language="en-IN">{say}. Open Blinkit now.</Say></Response>')
+                r = requests.post(f"{base}/Calls.json", auth=auth, timeout=15, data={
+                    "From": tw["call_from"], "To": tw["your_number"], "Twiml": twiml,
+                })
                 r.raise_for_status()
                 ok_any = True
                 log.info("Twilio call placed")
             except Exception as e:
-                log.error("Twilio call failed: %s", e)
+                log.error("Twilio call failed: %s %s", e, getattr(e, "response", None) and e.response.text)
 
     cmb = a.get("callmebot", {})
     if cmb.get("enabled"):
         try:
-            r = requests.get(
-                "https://api.callmebot.com/whatsapp.php",
-                timeout=20,
-                params={"phone": cmb["phone"], "text": body[:1000], "apikey": cmb["apikey"]},
-            )
+            r = requests.get("https://api.callmebot.com/whatsapp.php", timeout=20, params={
+                "phone": cmb["phone"], "text": body[:1000], "apikey": cmb["apikey"],
+            })
             r.raise_for_status()
             ok_any = True
             log.info("CallMeBot WhatsApp sent")
@@ -939,61 +640,40 @@ def send_alerts(cfg, title, lines, call=True):
             log.error("CallMeBot failed: %s", e)
 
     if not ok_any:
-        log.warning("No alert channel succeeded (check config.yaml)")
+        log.warning("No alert channel succeeded (are any enabled in config.yaml?)")
     return ok_any
 
 
-# --------------------------------------------------------------------------
-# Stock diffing & alert decision logic (calibrated for 3-min polling)
-# --------------------------------------------------------------------------
 def fmt(p):
     s = {True: "IN STOCK", False: "out of stock", None: "stock unknown"}[p["in_stock"]]
     return f"{p['name']}  {p.get('price', '')}  [{s}]"
 
 
 def clean_products(cfg, prods):
-    cleaned = {}
-    for p in prods.values():
-        nm = p["name"].strip().lower()
-        if nm.startswith(("showing results", "results for", "search results")):
-            continue
-        prev = cleaned.get(nm)
-        if prev is None:
-            cleaned[nm] = p
-        else:
-            if prev.get("in_stock") is None and p.get("in_stock") is not None:
-                prev["in_stock"] = p["in_stock"]
-            if not prev.get("price") and p.get("price"):
-                prev["price"] = p["price"]
-            if not prev.get("url") and p.get("url"):
-                prev["url"] = p["url"]
+    prods = {p["name"].strip().lower(): p for p in prods.values()
+             if not p["name"].strip().lower().startswith(
+                 ("showing results", "results for", "search results"))}
     only = [w.lower() for w in cfg.get("only_if_name_has") or []]
     if only:
-        cleaned = {
-            k: p for k, p in cleaned.items()
-            if p.get("watched") or any(w in k.replace("-", " ") for w in only)
-        }
-    return cleaned
+        prods = {k: p for k, p in prods.items()
+                 if p.get("watched") or any(w in k.replace("-", " ") for w in only)}
+    return prods
 
 
-def decide_alerts(cfg, state, name, prods, in_stock_now, now, interval=180):
+def decide_alerts(cfg, state, name, prods, in_stock_now, now):
     gone = float(cfg.get("gone_minutes", 180)) * 60
     warmup = float(cfg.get("warmup_minutes", 10)) * 60
     min_oos = float(cfg.get("min_out_of_stock_minutes", 15)) * 60
     dip_ratio = float(cfg.get("store_dip_ratio", 0.6))
-    # Avoid false "missing from page" logs on 3-minute polling intervals
-    missing_log_gap = max(interval * 2.5, 420)
-    stale_restart_gap = max(20 * 60, interval * 5)
-
     s = state.get(name)
     if not isinstance(s, dict) or "cars" not in s:
         s = state[name] = {"cars": {}}
     cars = s["cars"]
     last = s.get("last_check")
-    if last is None or now - last > stale_restart_gap:
+    if last is None or now - last > 20 * 60:
         s["warm_until"] = now + warmup
-        log.info("[%s] learning what's normally in stock for %.0f min, no alerts until then",
-                 name, warmup / 60)
+        log.info("[%s] learning what's normally in stock for %d min, no alerts until then",
+                 name, warmup // 60)
     warming = now < s.get("warm_until", 0)
     s["last_check"] = now
 
@@ -1005,8 +685,8 @@ def decide_alerts(cfg, state, name, prods, in_stock_now, now, interval=180):
         if not s.get("in_dip"):
             s["in_dip"] = True
             s["pre_dip"] = s.get("last_in_stock", [])
-            log.warning("[%s] store looks closed/partial: %d in stock vs usual %d",
-                        name, n_in, baseline)
+            log.warning("[%s] store looks closed/partial: %d in stock vs usual %d - "
+                        "won't treat its return as a restock", name, n_in, baseline)
     else:
         hb = int(now // 3600)
         hours[hb] = max(hours.get(hb, 0), n_in)
@@ -1017,22 +697,16 @@ def decide_alerts(cfg, state, name, prods, in_stock_now, now, interval=180):
         s["last_in_stock"] = sorted(in_stock_now.keys())
     s["hourly"] = {str(h): n for h, n in hours.items()}
     s.pop("recent", None)
-
-    pre_dip = set(s.get("pre_dip", [])) if (
-        s.get("in_dip") or now - s.get("dip_ended", 0) < 1800
-    ) else set()
+    pre_dip = set(s.get("pre_dip", [])) if (s.get("in_dip") or
+                                             now - s.get("dip_ended", 0) < 1800) else set()
     if not pre_dip:
         s.pop("pre_dip", None)
 
-    mass_return = sum(
-        1 for k in in_stock_now
-        if cars.get(k)
-        and not (cars[k].get("oos_at") and cars[k]["oos_at"] > cars[k].get("in_stock_at", 0))
-        and cars[k].get("in_stock_at")
-        and now - cars[k]["in_stock_at"] > gone
-    ) >= 5
+    mass_return = sum(1 for k in in_stock_now
+                      if cars.get(k) and not (cars[k].get("oos_at") and cars[k]["oos_at"] > cars[k].get("in_stock_at", 0))
+                      and cars[k].get("in_stock_at") and now - cars[k]["in_stock_at"] > gone) >= 5
     if mass_return:
-        log.info("[%s] many cars reappeared at once - store/page restored, skipping alerts", name)
+        log.info("[%s] many cars reappeared at once - store/page restored, not alerting those", name)
 
     out = []
     for k, p in prods.items():
@@ -1049,22 +723,22 @@ def decide_alerts(cfg, state, name, prods, in_stock_now, now, interval=180):
                 if now - rec["oos_at"] >= min_oos:
                     why = "back in stock"
                 else:
-                    note += f" -> no alert (< {min_oos / 60:.0f} min, treated as flicker)"
-            elif rec.get("in_stock_at") and now - rec["in_stock_at"] > missing_log_gap:
+                    note += f" -> no alert (shorter than {min_oos / 60:.0f} min, treated as a flicker)"
+            elif rec.get("in_stock_at") and now - rec["in_stock_at"] > 120:
                 mins = (now - rec["in_stock_at"]) / 60
-                note = f"STOCK-BACK after missing for {mins:.0f} min"
+                note = f"STOCK-BACK after missing from the page for {mins:.0f} min"
                 if now - rec["in_stock_at"] > gone and not mass_return:
                     why = "back in stock"
                 elif mass_return:
-                    note += " -> no alert (mass return)"
+                    note += " -> no alert (many cars reappeared at once: store/page restored)"
                 else:
-                    note += f" -> no alert (< {gone / 60:.0f} min missing)"
+                    note += f" -> no alert (missing less than {gone / 60:.0f} min, treated as a page glitch)"
             if why == "back in stock" and k in pre_dip:
-                why, note = None, note + " -> no alert (store reopening)"
+                why, note = None, note + " -> no alert (store reopening after a closure)"
             if why and warming:
-                why, note = None, note + " -> no alert (learning mode)"
+                why, note = None, note + " -> no alert (still learning after start)"
             if why == "back in stock" and dipping:
-                why, note = None, note + " -> no alert (store closed/partial)"
+                why, note = None, note + " -> no alert (store looks closed right now)"
             if why:
                 out.append((p, why))
                 note += " -> ALERT SENT"
@@ -1073,170 +747,124 @@ def decide_alerts(cfg, state, name, prods, in_stock_now, now, interval=180):
             first = rec.get("first_seen", now) if rec else now
             cars[k] = {"name": nm, "in_stock_at": now, "oos_at": None, "first_seen": first}
         elif p["in_stock"] is False:
-            rec = cars.setdefault(k, {"name": nm, "in_stock_at": 0, "oos_at": None, "first_seen": now})
+            rec = cars.setdefault(k, {"name": nm, "in_stock_at": 0, "oos_at": None,
+                                      "first_seen": now})
             if not rec.get("oos_at") or rec.get("in_stock_at", 0) > rec["oos_at"]:
                 rec["oos_at"] = now
                 if rec.get("in_stock_at"):
-                    log.info("[%s] STOCK-OUT: %s", name, nm)
+                    log.info("[%s] STOCK-OUT (was in stock, now out of stock / coming soon): %s",
+                             name, nm)
     return out
 
 
-def _process_result(cfg, state, name, raw_prods, once, elapsed, interval):
-    prods = clean_products(cfg, raw_prods)
-    in_stock_now = {
-        k: p for k, p in prods.items()
-        if p["in_stock"] is True or (p["in_stock"] is None and not p.get("watched"))
-    }
-    log.info("[%s] %d Hot Wheels listed, %d in stock (%.1fs)",
-             name, len(prods), len(in_stock_now), elapsed)
-    if once:
-        header = f"== {name} ({len(prods)} found, {len(in_stock_now)} in stock) =="
-        print("\n".join([header] + [f"   {fmt(p)}" for p in sorted(prods.values(), key=lambda x: x["name"])]))
-    if not prods:
-        log.warning("[%s] got 0 results, ignoring this check (run --once --dump to inspect)", name)
-        return
-    new = decide_alerts(cfg, state, name, prods, in_stock_now, time.time(), interval=interval)
-    if new and not once:
-        lines = [
-            f"- {p['name']} {p.get('price', '')} ({why})"
-            + (f"\n  {p['url']}" if p.get("url") else "")
-            for p, why in new
-        ][:15]
-        title = f"Hot Wheels in stock on Blinkit at {name}! {len(new)} new"
-        log.info("ALERT: %s\n%s", title, "\n".join(lines))
-        send_alerts(cfg, title, lines + [BLINKIT + "/s/?q=hot%20wheels"])
-    save_state(state)
+async def watch_address(cfg, checker, state, addr, once, settings, start_delay):
+    name = addr["name"]
+    failures = 0
+    if not once and start_delay:
+        await asyncio.sleep(start_delay)
+    while True:
+        if not once:
+            wait_cd = settings.cooldown_until - time.time()
+            if wait_cd > 0:
+                await asyncio.sleep(wait_cd)
+        t0 = time.time()
+        try:
+            prods = clean_products(cfg, await checker.check_address(addr))
+            failures = 0
+            if prods:
+                settings.rate_limit_alerted = False
+        except RateLimitError as e:
+            failures += 1
+            log.error("[%s] rate limit / block error: %s", name, e)
+            await handle_rate_limit(cfg, settings, name, str(e), once=once)
+            if once:
+                return
+            continue
+        except Exception as e:
+            failures += 1
+            log.error("[%s] check failed: %s", name, e)
+            if failures == 10:
+                send_alerts(cfg, f"Hot Wheels bot: 10 checks in a row failed at {name}",
+                            ["Blinkit may be blocking the bot. Check the logs."], call=False)
+            if once:
+                return
+            await asyncio.sleep(settings.interval + random.uniform(0, settings.jitter))
+            continue
+
+        in_stock_now = {k: p for k, p in prods.items()
+                        if p["in_stock"] is True or (p["in_stock"] is None and not p.get("watched"))}
+        log.info("[%s] %d Hot Wheels listed, %d in stock (%.1fs)",
+                 name, len(prods), len(in_stock_now), time.time() - t0)
+        if once:
+            print("\n".join([f"== {name} =="] + [f"   {fmt(p)}" for p in
+                             sorted(prods.values(), key=lambda x: x["name"])]))
+
+        if not prods:
+            log.warning("[%s] got 0 results, ignoring this check", name)
+        else:
+            new = decide_alerts(cfg, state, name, prods, in_stock_now, time.time())
+            if new and not once:
+                lines = [f"- {p['name']} {p.get('price', '')} ({why})"
+                         + (f"\n  {p['url']}" if p.get("url") else "")
+                         for p, why in new][:15]
+                title = f"Hot Wheels in stock on Blinkit at {name}! {len(new)} new"
+                log.info("ALERT: %s\n%s", title, "\n".join(lines))
+                send_alerts(cfg, title, lines + [BLINKIT + "/s/?q=hot%20wheels"])
+            save_state(state)
+        if once:
+            return
+        await asyncio.sleep(max(0, settings.interval - (time.time() - t0)) + random.uniform(0, settings.jitter))
 
 
-def _sleep_interruptible(seconds):
-    end = time.time() + max(0, seconds)
-    while not STOP_REQUESTED and time.time() < end:
-        time.sleep(min(1.0, max(0.1, end - time.time())))
-
-
-def run_http(cfg, once=False, dump=False, interval=180, jitter=15):
-    checker = HttpChecker(cfg, dump=dump)
-    state = load_state()
-    addrs = cfg["addresses"]
-    fail_counts = {a["name"]: 0 for a in addrs}
-    fail_alert_at = max(3, int(cfg.get("failure_alert_threshold", 5)))
-    log.info("Bot started (mobile HTTP mode). Checking %d address(es) every %ds (+0..%ds jitter).",
-             len(addrs), interval, jitter)
-    while not STOP_REQUESTED:
-        cycle_start = time.time()
-        for idx, addr in enumerate(addrs):
-            if STOP_REQUESTED:
-                break
-            name = addr["name"]
-            t0 = time.time()
-            try:
-                raw_prods = checker.check_address(addr)
-                fail_counts[name] = 0
-                _process_result(cfg, state, name, raw_prods, once, time.time() - t0, interval)
-            except Exception as e:
-                fail_counts[name] += 1
-                log.error("[%s] check failed (%d): %s", name, fail_counts[name], e)
-                if fail_counts[name] == fail_alert_at and not once:
-                    send_alerts(
-                        cfg,
-                        f"Hot Wheels bot alert: {fail_alert_at} checks failed at {name}",
-                        [str(e)[:300], "Check Termux logs (bot.log)."],
-                        call=False,
-                    )
-            if idx < len(addrs) - 1 and not STOP_REQUESTED:
-                _sleep_interruptible(random.uniform(2, 5))
-        if once or STOP_REQUESTED:
-            break
-        elapsed = time.time() - cycle_start
-        wait_s = max(15.0, interval - elapsed) + random.uniform(0, jitter)
-        log.info("Next check in %.0fs (%.1f min)", wait_s, wait_s / 60)
-        _sleep_interruptible(wait_s)
-
-
-async def run_playwright(cfg, once=False, dump=False, interval=180, jitter=15):
-    checker = PlaywrightChecker(cfg, dump=dump)
+async def run(cfg, once=False, headless=True, dump=False):
+    checker = Checker(cfg, headless=headless, dump=dump)
     await checker.start()
     state = load_state()
+    interval = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+    raw_jitter = cfg.get("jitter_seconds")
+    jitter = int(raw_jitter) if raw_jitter is not None else calc_jitter(interval)
+    settings = RuntimeSettings(interval, jitter)
     addrs = cfg["addresses"]
-    fail_counts = {a["name"]: 0 for a in addrs}
-    fail_alert_at = max(3, int(cfg.get("failure_alert_threshold", 5)))
-    log.info("Bot started (Playwright mode). Checking every %ds (+0..%ds jitter).", interval, jitter)
+    log.info("Check interval: %s (+0..%ds jitter)", format_interval(settings.interval), settings.jitter)
     try:
-        while not STOP_REQUESTED:
-            cycle_start = time.time()
-            for addr in addrs:
-                if STOP_REQUESTED:
-                    break
-                name = addr["name"]
-                t0 = time.time()
-                try:
-                    raw_prods = await checker.check_address(addr)
-                    fail_counts[name] = 0
-                    _process_result(cfg, state, name, raw_prods, once, time.time() - t0, interval)
-                except Exception as e:
-                    fail_counts[name] += 1
-                    log.error("[%s] check failed (%d): %s", name, fail_counts[name], e)
-                    if fail_counts[name] == fail_alert_at and not once:
-                        send_alerts(
-                            cfg,
-                            f"Hot Wheels bot alert: {fail_alert_at} checks failed at {name}",
-                            [str(e)[:300]],
-                            call=False,
-                        )
-            if once or STOP_REQUESTED:
-                break
-            elapsed = time.time() - cycle_start
-            wait_s = max(15.0, interval - elapsed) + random.uniform(0, jitter)
-            log.info("Next check in %.0fs (%.1f min)", wait_s, wait_s / 60)
-            for _ in range(int(wait_s)):
-                if STOP_REQUESTED:
-                    break
-                await asyncio.sleep(1)
+        await asyncio.gather(*[
+            watch_address(cfg, checker, state, a, once, settings, i * settings.interval / len(addrs))
+            for i, a in enumerate(addrs)])
     finally:
+        settings.stop_event.set()
         await checker.stop()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Blinkit Hot Wheels Alert Bot (Termux Edition)")
-    ap.add_argument("--once", action="store_true", help="check once and exit")
-    ap.add_argument("--dump", action="store_true", help="save raw responses to ./dumps")
-    ap.add_argument("--test-alert", action="store_true", help="send test notification and exit")
-    ap.add_argument("--interval", type=int, default=None, help="override poll interval seconds (default 180)")
-    ap.add_argument("--playwright", action="store_true", help="use Playwright Chromium (proot-distro only)")
-    ap.add_argument("--debug", action="store_true", help="enable verbose debug logs")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dump", action="store_true")
+    ap.add_argument("--show", action="store_true", help="show the browser window")
+    ap.add_argument("--test-alert", action="store_true")
+    ap.add_argument("--interval", type=int, help="save and use a new poll interval in seconds (min 30)")
+    ap.add_argument("--set-interval", action="store_true", help="interactively set poll interval in config.yaml and exit")
     args = ap.parse_args()
-
-    level = logging.DEBUG if args.debug else logging.INFO
-    log_handler = RotatingFileHandler(
-        HERE / "bot.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
-    )
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(message)s",
-        datefmt="%H:%M:%S",
-        handlers=[logging.StreamHandler(), log_handler],
-    )
-
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
-
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
+                        handlers=[logging.StreamHandler(), logging.FileHandler(HERE / "bot.log")])
     cfg = load_config()
+    if args.interval is not None:
+        if args.interval < MIN_INTERVAL_SECONDS:
+            sys.exit(f"Minimum allowed interval is {MIN_INTERVAL_SECONDS} seconds.")
+        saved_i, saved_j = update_config_interval(cfg, args.interval)
+        log.info("Saved interval: %s (+0..%ds jitter)", format_interval(saved_i), saved_j)
+        if not (args.once or args.test_alert or args.set_interval):
+            asyncio.run(run(cfg, once=False, headless=not args.show, dump=args.dump))
+            return
+    if args.set_interval:
+        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+        _prompt_interval_sync(cfg, cur, wait_seconds=None, stop_event=threading.Event(), is_rate_limit=False)
+        return
     if args.test_alert:
-        ok = send_alerts(
-            cfg,
-            "Test alert: Hot Wheels Bot ready!",
-            ["Termux mobile bot chal raha hai. Stock milte hi yaha message aayega."],
-        )
-        sys.exit(0 if ok else 1)
-
-    interval = max(45, int(args.interval if args.interval is not None else cfg.get("poll_interval_seconds", 180)))
-    jitter = max(0, int(cfg.get("jitter_seconds", 15)))
-    use_pw = args.playwright or str(cfg.get("http_client", "")).lower() == "playwright"
-
-    if use_pw:
-        asyncio.run(run_playwright(cfg, once=args.once, dump=args.dump, interval=interval, jitter=jitter))
-    else:
-        run_http(cfg, once=args.once, dump=args.dump, interval=interval, jitter=jitter)
+        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+        send_alerts(cfg, "Test alert from your Hot Wheels bot",
+                    [f"If you got this, alerts work. Interval: {format_interval(cur)}"])
+        return
+    asyncio.run(run(cfg, once=args.once, headless=not args.show, dump=args.dump))
 
 
 if __name__ == "__main__":
