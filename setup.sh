@@ -2,7 +2,6 @@
 set -e
 cd "$(dirname "$0")"
 
-# Clean, minimalist Termux colors
 BOLD="\033[1m"
 DIM="\033[2m"
 CYAN="\033[36m"
@@ -13,16 +12,16 @@ RESET="\033[0m"
 
 clear
 echo -e "${CYAN}${BOLD}╭────────────────────────────────────────╮${RESET}"
-echo -e "${CYAN}${BOLD}│${RESET}    ${BOLD}BLINKIT HOT WHEELS CHECKER SETUP${RESET}    ${CYAN}${BOLD}│${RESET}"
-echo -e "${CYAN}${BOLD}│${RESET}        ${GREEN}${BOLD}Created by Riyanshu Sinh${RESET}        ${CYAN}${BOLD}│${RESET}"
-echo -e "${CYAN}${BOLD}│${RESET}    ${DIM}Termux Edition  •  Local & Safe${RESET}     ${CYAN}${BOLD}│${RESET}"
+echo -e "${CYAN}${BOLD}│${RESET}${BOLD}    BLINKIT HOT WHEELS CHECKER SETUP    ${RESET}${CYAN}${BOLD}│${RESET}"
+echo -e "${CYAN}${BOLD}│${RESET}${GREEN}${BOLD}        Created by Riyanshu Sinh        ${RESET}${CYAN}${BOLD}│${RESET}"
+echo -e "${CYAN}${BOLD}│${RESET}${DIM}     Termux Edition • Local & Safe      ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}╰────────────────────────────────────────╯${RESET}"
 echo ""
-echo -e "${DIM}[1/2] Termux packages check ho rahe hain...${RESET}"
+echo -e "${DIM}[1/2] Checking Termux packages (python, curl)...${RESET}"
 pkg update -y >/dev/null 2>&1 || true
 pkg install -y python curl >/dev/null 2>&1 || pkg install -y python curl
 
-echo -e "${DIM}[2/2] Python libraries install ho rahi hain...${RESET}"
+echo -e "${DIM}[2/2] Installing Python libraries...${RESET}"
 pip install -q -r requirements.txt 2>/dev/null || pip install -r requirements.txt
 
 echo -e "${GREEN}✓ Packages ready!${RESET}"
@@ -30,11 +29,11 @@ sleep 1
 
 if [ -f config.yaml ]; then
     echo ""
-    printf "%b?%b config.yaml pehle se hai. Dobara setup? %b(y/N):%b " "$YELLOW" "$RESET" "$DIM" "$RESET"
+    printf "%b?%b config.yaml already exists. Reconfigure? %b(y/N):%b " "$YELLOW" "$RESET" "$DIM" "$RESET"
     read -r REDO
     if [ "$REDO" != "y" ] && [ "$REDO" != "Y" ]; then
         echo ""
-        echo -e "${GREEN}✓ Existing config.yaml safe hai.${RESET}"
+        echo -e "${GREEN}✓ Existing config.yaml kept unchanged.${RESET}"
         echo -e "  Test:  ${YELLOW}python bot.py --test-alert${RESET}"
         echo -e "  Start: ${GREEN}bash start.sh${RESET}"
         echo -e "  ${DIM}Created by Riyanshu Sinh${RESET}"
@@ -49,7 +48,6 @@ import sys
 from pathlib import Path
 import yaml
 
-# Minimalist ANSI palette (mobile portrait friendly)
 B = "\033[1m"
 D = "\033[2m"
 C = "\033[36m"
@@ -119,18 +117,18 @@ def ask_float(prompt):
         try:
             val = float(raw)
             if val == 0:
-                print(f"  {R}!{X} 0 allowed nahi hai. Exact value dalein.")
+                print(f"  {R}!{X} 0 is not allowed. Enter exact coordinate.")
                 continue
             return val
         except ValueError:
-            print(f"  {R}!{X} Sahi number dalein (e.g. 22.990130).")
+            print(f"  {R}!{X} Enter a valid number (e.g. 19.0760).")
 
 def ask_nonempty(prompt):
     while True:
         val = input(f"{C}›{X} {prompt}").strip()
         if val:
             return val
-        print(f"  {R}!{X} Ye field khali nahi chhod sakte.")
+        print(f"  {R}!{X} This field cannot be empty.")
 
 def ask_yn(prompt):
     while True:
@@ -139,7 +137,7 @@ def ask_yn(prompt):
             return True
         if ans in ("n", "no"):
             return False
-        print(f"  {R}!{X} Sirf 'y' ya 'n' type karein.")
+        print(f"  {R}!{X} Please type 'y' or 'n'.")
 
 def mask_token(tok):
     if len(tok) <= 10:
@@ -156,8 +154,8 @@ loaded = yaml.safe_load(tpl.read_text(encoding="utf-8")) if tpl.exists() else {}
 cfg = deep_merge(DEFAULTS, loaded)
 
 # --- STEP 1: ADDRESS & COORDINATES ---
-header("STEP 1 OF 3  •  LOCATION", "Google Maps coordinates enter karein")
-print(f"{D}Tip: Maps par long-press karke copy karein.{X}\n")
+header("STEP 1 OF 3  •  LOCATION", "Enter Google Maps coordinates")
+print(f"{D}Tip: Long-press on Google Maps to copy.{X}\n")
 
 label = input(f"{C}›{X} Address Name {D}(default: Home){X}: ").strip() or "Home"
 lat = ask_float("Latitude  : ")
@@ -165,26 +163,26 @@ lon = ask_float("Longitude : ")
 cfg["addresses"] = [{"name": label, "lat": lat, "lon": lon}]
 
 # --- STEP 2: HOT WHEELS LINK(S) ---
-header("STEP 2 OF 3  •  HOT WHEELS", "Skip = Sab cars | Link = Sirf wahi")
-print(f"{D}• Blank Enter  -> Sab die-cast cars{X}")
-print(f"{D}• Blinkit Link -> Sirf wahi car(s){X}\n")
+header("STEP 2 OF 3  •  HOT WHEELS", "Skip = All cars | Link = Selected")
+print(f"{D}• Blank Enter  -> All die-cast cars{X}")
+print(f"{D}• Blinkit Link -> Only those car(s){X}\n")
 
 urls = []
 first = input(f"{C}›{X} Specific Link {D}(Enter to skip){X}: ").strip()
 
 if first:
     if "blinkit.com" not in first.lower():
-        print(f"  {Y}!{X} Note: Ye blinkit.com link nahi lag raha.")
+        print(f"  {Y}!{X} Note: This does not look like a blinkit.com link.")
     urls.append(first)
     print(f"  {G}✓{X} Added link #1\n")
 
     while ask_yn("Another one to add?"):
         nxt = ask_nonempty(f"Link #{len(urls) + 1}: ")
         if nxt in urls:
-            print(f"  {Y}!{X} Ye link pehle hi add ho chuka hai.")
+            print(f"  {Y}!{X} This link is already added.")
             continue
         if "blinkit.com" not in nxt.lower():
-            print(f"  {Y}!{X} Note: Ye blinkit.com link nahi lag raha.")
+            print(f"  {Y}!{X} Note: This does not look like a blinkit.com link.")
         urls.append(nxt)
         print(f"  {G}✓{X} Added link #{len(urls)}\n")
 
@@ -199,9 +197,9 @@ else:
     cfg["watch_urls"] = []
 
 # --- STEP 3: TELEGRAM ALERTS ---
-header("STEP 3 OF 3  •  TELEGRAM", "Alert ke liye bot details dalein")
+header("STEP 3 OF 3  •  TELEGRAM", "Enter bot details for alerts")
 print(f"{D}1. @BotFather  -> /newbot -> Bot Token{X}")
-print(f"{D}   (Naye bot me Start zaroor dabayein){X}")
+print(f"{D}   (Press Start inside your new bot){X}")
 print(f"{D}2. @userinfobot -> /start  -> User ID{X}\n")
 
 tg_token = ask_nonempty("Bot Token (from @BotFather): ")
@@ -229,7 +227,7 @@ if urls:
         print(f"             {D}{i}. {short_url(u)}{X}")
 else:
     print(f"  {B}Mode     :{X} {C}All Hot Wheels (Die-cast){X}")
-print(f"  {B}Interval :{X} Har 3 minute (180s)")
+print(f"  {B}Interval :{X} Every 3 minutes (180s)")
 print(f"  {B}Telegram :{X} {mask_token(tg_token)} | ID: {tg_chat}")
 print()
 print(f"{C}{'─' * (W + 2)}{X}")
@@ -243,21 +241,21 @@ PYEOF
 python "$TMP_PY"
 chmod +x start.sh 2>/dev/null || true
 
-printf "%b?%b Test alert bhejkar start karein? %b(y/N):%b " "$YELLOW" "$RESET" "$DIM" "$RESET"
+printf "%b?%b Send test alert and start now? %b(y/N):%b " "$YELLOW" "$RESET" "$DIM" "$RESET"
 read -r RUN_NOW
 if [ "$RUN_NOW" = "y" ] || [ "$RUN_NOW" = "Y" ]; then
     echo ""
-    echo -e "${CYAN}==> Telegram test alert bhej rahe hain...${RESET}"
+    echo -e "${CYAN}==> Sending Telegram test alert...${RESET}"
     if python bot.py --test-alert; then
         echo ""
-        echo -e "${GREEN}✓ Test OK! Bot start ho raha hai...${RESET}"
+        echo -e "${GREEN}✓ Test successful! Starting bot...${RESET}"
         echo -e "${DIM}  (Created by Riyanshu Sinh | Ctrl+C to stop)${RESET}"
         sleep 1
         exec bash start.sh
     else
         echo ""
-        echo -e "${RED}! Test alert fail hua. Token/User ID check karein.${RESET}"
-        echo -e "${DIM}  Dobara setup: bash setup.sh${RESET}"
+        echo -e "${RED}! Test alert failed. Check your Token/User ID.${RESET}"
+        echo -e "${DIM}  Run setup again: bash setup.sh${RESET}"
         exit 1
     fi
 fi
