@@ -1,1 +1,18 @@
+# Private config (address, Telegram token, chat ID)
+config.yaml
+config.yml
+.env
+
+# Bot state, logs, and debug dumps
+state.json
+bot.log
+bot.log.*
+*.log
+dumps/
+
+# Python cache & backups
+__pycache__/
+*.py[cod]
+*.bak
+*.zip
 
