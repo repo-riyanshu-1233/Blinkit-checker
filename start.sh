@@ -35,7 +35,7 @@ trap cleanup INT TERM
 
 clear
 echo -e "${CYAN}${BOLD}╭────────────────────────────────────────╮${RESET}"
-echo -e "${CYAN}${BOLD}│${RESET}${BOLD}       BLINKIT HOT WHEELS CHECKER       ${RESET}${CYAN}${BOLD}│${RESET}"
+echo -e "${CYAN}${BOLD}│${RESET}${BOLD}       BLINKIT STOCK CHECKER       ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}│${RESET}${GREEN}${BOLD}        Created by Riyanshu Sinh        ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}│${RESET}${DIM}     Termux Edition • Live Monitor      ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}╰────────────────────────────────────────╯${RESET}"
