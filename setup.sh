@@ -12,7 +12,7 @@ RESET="\033[0m"
 
 clear
 echo -e "${CYAN}${BOLD}╭────────────────────────────────────────╮${RESET}"
-echo -e "${CYAN}${BOLD}│${RESET}${BOLD}    BLINKIT HOT WHEELS CHECKER SETUP    ${RESET}${CYAN}${BOLD}│${RESET}"
+echo -e "${CYAN}${BOLD}│${RESET}${BOLD}    BLINKIT STOCK CHECKER SETUP    ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}│${RESET}${GREEN}${BOLD}        Created by Riyanshu Sinh        ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}│${RESET}${DIM}     Termux Edition • Local & Safe      ${RESET}${CYAN}${BOLD}│${RESET}"
 echo -e "${CYAN}${BOLD}╰────────────────────────────────────────╯${RESET}"
