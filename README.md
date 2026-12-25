@@ -31,26 +31,24 @@ Open Termux and run:
 
 ```bash
 pkg update -y && pkg install -y git
-git clone [https://github.com/repo-riyanshu-1233/Blinkit-checker.git](https://github.com/repo-riyanshu-1233/Blinkit-checker.git) ~/blinkit-bot
-cd ~/blinkit-bot
+git clone [https://github.com/repo-riyanshu-1233/blinkit-checker.git](https://github.com/repo-riyanshu-1233/blinkit-checker.git) ~/blinkit-checker
+cd ~/blinkit-checker
 ```
 
-*(If you want optional native phone notifications too, also run `pkg install -y termux-api`.)*
+*(For optional native phone notifications too, also run `pkg install -y termux-api`.)*
 
 ---
 
 ## Step 3: Run Interactive Setup
 
-Start the setup wizard:
-
 ```bash
 bash setup.sh
 ```
 
-It automatically installs `python`, `curl`, and the Python packages from `requirements.txt`, then asks you for:
+It installs `python`, `curl`, and the Python packages from `requirements.txt`, then asks you for:
 
 - **Address label** — Name shown in alerts (default: `Home`).
-- **Latitude & Longitude** — Paste from Google Maps (trailing commas are removed automatically). You can also add multiple addresses.
+- **Latitude & Longitude** — Paste from Google Maps (trailing commas are stripped automatically). You can also add multiple addresses.
 - **Check interval (seconds)** — Default is `180` (every 3 minutes; minimum allowed is `45`).
 - **Filter mode** — Choose `Y` to track only single die-cast cars, or `n` to track all Hot Wheels items.
 - **Specific product URLs** *(optional)* — Comma-separated Blinkit product links, or press **Enter** to skip.
@@ -73,7 +71,7 @@ Confirm you receive a test alert on Telegram.
 ```bash
 python bot.py --once
 ```
-Confirm the bot performs a stock check without errors.
+Confirm the bot completes a stock check without errors.
 
 ---
 
@@ -93,12 +91,10 @@ How it works after starting:
 
 ## Step 6: Keep Termux Alive in the Background
 
-On Android phones, do the following so the system does not kill the bot:
-
 - Set **Settings → Apps → Termux → Battery** to **Unrestricted**.
 - Enable **Autostart** for Termux (if your phone brand has this option).
 - Open **Recents** and **Lock** the Termux window.
-- Minimize Termux using the **Home** button — do **not** swipe it away or tap **Exit** in the notification.
+- Minimize Termux with the **Home** button — do **not** swipe it away or tap **Exit** in the notification.
 
 ---
 
@@ -106,13 +102,13 @@ On Android phones, do the following so the system does not kill the bot:
 
 - **View live logs:** Swipe from the left edge in Termux → **New Session**, then run:
   ```bash
-  tail -f ~/blinkit-bot/bot.log
+  tail -f ~/blinkit-checker/bot.log
   ```
 - **Stop the bot:** Press `Ctrl + C` in the session where `start.sh` is running (stops the bot and releases wake-lock cleanly).
 - **Change address, interval, or token:** Run `bash setup.sh` again and press `y` when asked to reconfigure.
 - **Update the bot later:**
   ```bash
-  cd ~/blinkit-bot && git pull
+  cd ~/blinkit-checker && git pull
   ```
 
 ---
