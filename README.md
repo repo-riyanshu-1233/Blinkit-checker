@@ -31,7 +31,7 @@ Open Termux and run:
 
 ```bash
 pkg update -y && pkg install -y git
-git clone [https://github.com/YOUR_USERNAME/YOUR_REPO.git](https://github.com/YOUR_USERNAME/YOUR_REPO.git) ~/blinkit-bot
+git clone [https://github.com/repo-riyanshu-1233/Blinkit-checker.git](https://github.com/repo-riyanshu-1233/Blinkit-checker.git) ~/blinkit-bot
 cd ~/blinkit-bot
 ```
 
