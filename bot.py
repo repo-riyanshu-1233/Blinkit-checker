@@ -23,15 +23,20 @@ import os
 import random
 import re
 import select
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
 import yaml
-from playwright.async_api import async_playwright
+
+try:
+    from playwright.async_api import async_playwright
+except Exception:
+    async_playwright = None
 
 HERE = Path(__file__).resolve().parent
 CONFIG_FILE = HERE / "config.yaml"
@@ -257,6 +262,23 @@ def check_block_text(text, has_products=False):
     return None
 
 
+def normalize_url(raw):
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text and "blinkit.com" in text.lower():
+        text = "https://" + text
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.netloc:
+        return text
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+
+
+def extract_prid(url):
+    m = re.search(r"/prid/(\d+)", url or "", re.I)
+    return m.group(1) if m else None
+
+
 def load_config():
     if not CONFIG_FILE.exists():
         sys.exit("config.yaml not found. Copy config.example.yaml to config.yaml and fill it in.")
@@ -295,7 +317,9 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
 
 
 NAME_KEYS = ("name", "display_name", "product_name", "title")
@@ -432,28 +456,162 @@ PRODUCT_PAGE_JS = r"""
 """
 
 
+def parse_html_product(html, url):
+    m_h1 = re.search(r"<h1[^>]*>(.*?)</h1>", html or "", re.I | re.S)
+    name = re.sub(r"<[^>]+>", " ", m_h1.group(1)).strip() if m_h1 else ""
+    name = re.sub(r"\s+", " ", name)
+    if not name:
+        m_title = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+        if m_title:
+            title = re.sub(r"\s*[-|]\s*blinkit.*$", "", re.sub(r"\s+", " ", m_title.group(1)).strip(), flags=re.I)
+            if title and "access denied" not in title.lower():
+                name = title
+    text = re.sub(r"<[^>]+>", " ", html or " ")
+    text = re.sub(r"\s+", " ", text)
+    oos = bool(re.search(r"coming soon|out of stock|notify me|sold out|currently unavailable", text, re.I))
+    add = bool(re.search(r"add to cart|\bADD\b", text))
+    m_price = re.search(r"₹\s?\d[\d,]*", text)
+    price = m_price.group(0) if m_price else ""
+    if not name:
+        slug = re.search(r"/prn/([^/]+)/", url or "")
+        name = slug.group(1).replace("-", " ").title() if slug else url
+    return {"name": name, "in_stock": False if oos else (True if add else None), "price": price}
+
+
 class Checker:
     def __init__(self, cfg, headless=True, dump=False):
         self.cfg = cfg
         self.headless = headless
         self.dump = dump
         self.terms = [t.lower() for t in cfg.get("must_contain", ["hot wheels", "hotwheels"])]
+        self.http_client = str(cfg.get("http_client") or "auto").lower()
+        self.timeout = int(cfg.get("request_timeout_seconds") or 25)
         self.pw = self.browser = None
+        self.use_http_fallback = self.http_client in ("http", "requests", "curl")
+
+    def _http_headers(self, lat, lon):
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 13; Mobile) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-IN,en;q=0.9",
+            "lat": str(lat),
+            "lon": str(lon),
+        }
+        custom = self.cfg.get("custom_headers") or {}
+        if isinstance(custom, dict):
+            headers.update({str(k): str(v) for k, v in custom.items()})
+        raw_cookie = str(self.cfg.get("raw_cookie") or "").strip()
+        cookie_parts = [f"gr_1_lat={lat}", f"gr_1_lon={lon}", "gr_1_locality=1"]
+        if raw_cookie:
+            cookie_parts.append(raw_cookie)
+        headers["Cookie"] = "; ".join(cookie_parts)
+        return headers
+
+    def _fetch_http(self, url, lat, lon):
+        headers = self._http_headers(lat, lon)
+        try:
+            r = requests.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+            if r.status_code in BLOCK_STATUSES:
+                raise RateLimitError(f"HTTP {r.status_code} on {url[:100]}")
+            r.raise_for_status()
+            return r.text
+        except RateLimitError:
+            raise
+        except Exception as req_err:
+            try:
+                res = subprocess.run(
+                    [
+                        "curl", "-sL", "--max-time", str(self.timeout),
+                        "-w", "\n%{http_code}",
+                        "-H", f"User-Agent: {headers['User-Agent']}",
+                        "-H", f"Cookie: {headers['Cookie']}",
+                        "-H", f"lat: {lat}",
+                        "-H", f"lon: {lon}",
+                        url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                out = res.stdout or ""
+                code_str, _, body = out.rpartition("\n")
+                status = int(code_str.strip()) if code_str.strip().isdigit() else 200
+                if status in BLOCK_STATUSES:
+                    raise RateLimitError(f"HTTP {status} via curl on {url[:100]}")
+                return body
+            except RateLimitError:
+                raise
+            except Exception as curl_err:
+                raise RuntimeError(f"HTTP fetch failed ({req_err}; curl: {curl_err})") from req_err
 
     async def start(self):
-        self.pw = await async_playwright().start()
-        self.browser = await self.pw.chromium.launch(
-            headless=self.headless,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        if self.use_http_fallback:
+            log.info("Using HTTP/curl fallback mode (http_client=%s).", self.http_client)
+            return
+        if async_playwright is None:
+            self.use_http_fallback = True
+            log.warning("Playwright not importable; using HTTP/curl fallback.")
+            return
+        try:
+            self.pw = await async_playwright().start()
+            self.browser = await self.pw.chromium.launch(
+                headless=self.headless,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception as exc:
+            self.use_http_fallback = True
+            log.warning("Playwright unavailable (%s); using HTTP/curl fallback.", exc)
+            await self.stop()
 
     async def stop(self):
         if self.browser:
-            await self.browser.close()
+            try:
+                await self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
         if self.pw:
-            await self.pw.stop()
+            try:
+                await self.pw.stop()
+            except Exception:
+                pass
+            self.pw = None
+
+    def _watch_urls(self):
+        seen = set()
+        urls = []
+        for raw in (self.cfg.get("watch_urls") or []):
+            u = normalize_url(str(raw))
+            if not u:
+                continue
+            prid = extract_prid(u)
+            key = f"prid:{prid}" if prid else u.lower()
+            if key not in seen:
+                seen.add(key)
+                urls.append((key, u))
+        return urls
+
+    async def _check_address_http(self, addr):
+        lat, lon = str(addr["lat"]), str(addr["lon"])
+        products = {}
+        loop = asyncio.get_running_loop()
+        for key, url in self._watch_urls():
+            html = await loop.run_in_executor(None, self._fetch_http, url, lat, lon)
+            marker = check_block_text(html, has_products=False)
+            if marker:
+                raise RateLimitError(f"Blocked on watch link ({marker})")
+            info = parse_html_product(html, url)
+            products["url:" + key] = {"id": key, "watched": True, "url": url, **info}
+        return products
 
     async def check_address(self, addr):
+        if self.use_http_fallback or not self.browser:
+            return await self._check_address_http(addr)
+
         lat, lon = str(addr["lat"]), str(addr["lon"])
         ctx = await self.browser.new_context(
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -533,7 +691,7 @@ class Checker:
                         if p["name"].lower() == item["name"].lower() and p["in_stock"] is None:
                             p["in_stock"] = item["in_stock"]
 
-            for url in self.cfg.get("watch_urls") or []:
+            for key, url in self._watch_urls():
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if resp and resp.status in BLOCK_STATUSES:
                     raise RateLimitError(f"HTTP {resp.status} on watch link")
@@ -546,8 +704,7 @@ class Checker:
                 if not info["name"]:
                     slug = re.search(r"/prn/([^/]+)/", url)
                     info["name"] = slug.group(1).replace("-", " ").title() if slug else url
-                key = "url:" + url
-                products[key] = {"id": key, "watched": True, "url": url, **info}
+                products["url:" + key] = {"id": key, "watched": True, "url": url, **info}
 
             text = (await page.inner_text("body"))[:2500]
             marker = check_block_text(text, has_products=bool(products))
@@ -650,14 +807,21 @@ def fmt(p):
 
 
 def clean_products(cfg, prods):
-    prods = {p["name"].strip().lower(): p for p in prods.values()
-             if not p["name"].strip().lower().startswith(
-                 ("showing results", "results for", "search results"))}
+    cleaned = {}
+    for idx, p in enumerate(prods.values()):
+        raw_name = (p.get("name") or "").strip()
+        low = raw_name.lower()
+        if low.startswith(("showing results", "results for", "search results")):
+            continue
+        key = low if raw_name else f"item_{idx}"
+        if key in cleaned:
+            key = f"{key}#{idx}"
+        cleaned[key] = p
     only = [w.lower() for w in cfg.get("only_if_name_has") or []]
     if only:
-        prods = {k: p for k, p in prods.items()
-                 if p.get("watched") or any(w in k.replace("-", " ") for w in only)}
-    return prods
+        cleaned = {k: p for k, p in cleaned.items()
+                   if p.get("watched") or any(w in k.replace("-", " ") for w in only)}
+    return cleaned
 
 
 def decide_alerts(cfg, state, name, prods, in_stock_now, now):
