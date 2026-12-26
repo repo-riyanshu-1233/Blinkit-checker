@@ -30,9 +30,10 @@ Before running the commands, keep these ready:
 Open Termux and run:
 
 ```bash
-pkg update -y && pkg install -y git
+pkg update -y && pkg install -y git nodejs python curl
 git clone https://github.com/repo-riyanshu-1233/blinkit-checker.git ~/blinkit-checker
 cd ~/blinkit-checker
+export PLAYWRIGHT_NODEJS_PATH="$(which node)"
 ```
 
 *(For optional native phone notifications too, also run `pkg install -y termux-api`.)*
