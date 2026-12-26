@@ -67,7 +67,7 @@ DEFAULTS = {
     "watch_urls": [],
     "addresses": [],
     "poll_interval_seconds": 180,
-    "jitter_seconds": 10,
+    "jitter_seconds": 15,
     "min_out_of_stock_minutes": 15,
     "warmup_minutes": 10,
     "gone_minutes": 180,
@@ -113,6 +113,30 @@ def header(title, subtitle=""):
     if subtitle:
         print(f"{C}{B}│{X} {D}{subtitle.center(W - 2)}{X} {C}{B}│{X}")
     print(f"{C}{B}╰{'─' * W}╯{X}\n")
+
+def format_interval(seconds):
+    mins = seconds / 60.0
+    if float(mins).is_integer():
+        return f"{seconds}s ({int(mins)} min)"
+    return f"{seconds}s ({mins:.1f} min)"
+
+def calc_jitter(interval):
+    return min(20, max(5, interval // 12))
+
+def ask_interval(current=180):
+    while True:
+        raw = input(f"{C}›{X} Interval in seconds {D}(default: {current}):{X} ").strip()
+        if not raw:
+            return current
+        try:
+            val = int(raw)
+        except ValueError:
+            print(f"  {R}!{X} Enter a valid number (e.g. 120, 180, 300).")
+            continue
+        if val < 60:
+            print(f"  {R}!{X} Minimum allowed interval is 60 seconds.")
+            continue
+        return val
 
 def clean_blinkit_url(raw):
     text = (raw or "").strip()
@@ -196,11 +220,11 @@ def show_status(cfg):
         loc = "Not set"
     tg = ((cfg.get("alerts") or {}).get("telegram") or {})
     tg_info = f"{mask_token(tg.get('bot_token'))} | ID: {tg.get('chat_id') or '?'}"
-    interval = cfg.get("poll_interval_seconds") or 180
+    interval = int(cfg.get("poll_interval_seconds") or 180)
     urls = get_saved_urls(cfg)
     print(f"  {B}Location :{X} {loc}")
     print(f"  {B}Telegram :{X} {tg_info}")
-    print(f"  {B}Interval :{X} {interval}s")
+    print(f"  {B}Interval :{X} Every {format_interval(interval)}")
     if urls:
         print(f"  {B}Mode     :{X} {G}{len(urls)} Specific Car(s) Only{X}")
         for i, u in enumerate(urls, 1):
@@ -232,17 +256,18 @@ cfg = deep_merge(DEFAULTS, raw_cfg)
 changed = False
 
 while True:
-    header("QUICK MENU • CONFIG FOUND", "Token & Location stay saved")
+    header("QUICK MENU • CONFIG FOUND", "Token, Location & Links stay saved")
     show_status(cfg)
     print(f"  {G}1){X} Add new product link(s)")
     print(f"  {C}2){X} View / remove saved links")
-    print(f"  {Y}3){X} Full setup again (token, GPS, etc.)")
-    print(f"  {D}4){X} Keep config & exit\n")
+    print(f"  {Y}3){X} Change check interval")
+    print(f"  {R}4){X} Full setup again (token, GPS, etc.)")
+    print(f"  {D}5){X} Keep config & exit\n")
 
-    choice = input(f"{Y}?{X} Choose option {D}(1-4, default 1):{X} ").strip() or "1"
+    choice = input(f"{Y}?{X} Choose option {D}(1-5, default 1):{X} ").strip() or "1"
 
     if choice == "1":
-        header("ADD PRODUCT LINK(S)", "Token & Location untouched")
+        header("ADD PRODUCT LINK(S)", "Token, Location & Time untouched")
         urls = get_saved_urls(cfg)
         keys = {url_key(u) for u in urls}
         if urls:
@@ -342,14 +367,31 @@ while True:
             input(f"{D}Press Enter to continue...{X}")
 
     elif choice == "3":
-        sys.exit(20)
+        header("CHANGE CHECK INTERVAL", "Choose how often to check stock")
+        cur = int(cfg.get("poll_interval_seconds") or 180)
+        print(f"  {B}Current :{X} {format_interval(cur)}\n")
+        print(f"{D}• 60  = 1 min   • 120 = 2 min{X}")
+        print(f"{D}• 180 = 3 min   • 300 = 5 min (safer){X}\n")
+        new_int = ask_interval(current=cur)
+        if new_int != cur:
+            cfg["poll_interval_seconds"] = new_int
+            cfg["jitter_seconds"] = calc_jitter(new_int)
+            save_cfg(cfg)
+            changed = True
+            print(f"\n  {G}✓{X} Updated interval to {format_interval(new_int)}")
+        else:
+            print(f"\n  {D}Interval kept unchanged ({format_interval(cur)}).{X}")
+        input(f"{D}Press Enter to continue...{X}")
 
     elif choice == "4":
+        sys.exit(20)
+
+    elif choice == "5":
         print_final(cfg, changed=changed)
         sys.exit(0 if changed else 10)
 
     else:
-        print(f"  {R}!{X} Enter 1, 2, 3, or 4.")
+        print(f"  {R}!{X} Enter 1, 2, 3, 4, or 5.")
 PYEOF
 
     RC=0
@@ -394,7 +436,7 @@ DEFAULTS = {
     "watch_urls": [],
     "addresses": [],
     "poll_interval_seconds": 180,
-    "jitter_seconds": 10,
+    "jitter_seconds": 15,
     "min_out_of_stock_minutes": 15,
     "warmup_minutes": 10,
     "gone_minutes": 180,
@@ -452,6 +494,30 @@ def ask_float(prompt):
             return val
         except ValueError:
             print(f"  {R}!{X} Enter a valid number (e.g. 19.0760).")
+
+def ask_interval(current=180):
+    while True:
+        raw = input(f"{C}›{X} Interval in seconds {D}(default: {current}):{X} ").strip()
+        if not raw:
+            return current
+        try:
+            val = int(raw)
+        except ValueError:
+            print(f"  {R}!{X} Enter a valid number (e.g. 120, 180, 300).")
+            continue
+        if val < 60:
+            print(f"  {R}!{X} Minimum allowed interval is 60 seconds.")
+            continue
+        return val
+
+def format_interval(seconds):
+    mins = seconds / 60.0
+    if float(mins).is_integer():
+        return f"{seconds}s ({int(mins)} min)"
+    return f"{seconds}s ({mins:.1f} min)"
+
+def calc_jitter(interval):
+    return min(20, max(5, interval // 12))
 
 def ask_nonempty(prompt):
     while True:
@@ -512,7 +578,7 @@ tpl = Path("config.example.yaml")
 loaded = yaml.safe_load(tpl.read_text(encoding="utf-8")) if tpl.exists() else {}
 cfg = deep_merge(DEFAULTS, loaded)
 
-header("STEP 1 OF 3  •  LOCATION", "Enter Google Maps coordinates")
+header("STEP 1 OF 4  •  LOCATION", "Enter Google Maps coordinates")
 print(f"{D}Tip: Long-press on Google Maps to copy.{X}\n")
 
 label = input(f"{C}›{X} Address Name {D}(default: Home){X}: ").strip() or "Home"
@@ -520,7 +586,7 @@ lat = ask_float("Latitude  : ")
 lon = ask_float("Longitude : ")
 cfg["addresses"] = [{"name": label, "lat": lat, "lon": lon}]
 
-header("STEP 2 OF 3  •  HOT WHEELS", "Skip = All cars | Link = Selected")
+header("STEP 2 OF 4  •  HOT WHEELS", "Skip = All cars | Link = Selected")
 print(f"{D}• Blank Enter  -> All die-cast cars{X}")
 print(f"{D}• Blinkit Link -> Only those car(s){X}\n")
 
@@ -558,7 +624,15 @@ else:
     cfg["only_if_name_has"] = ["die cast", "diecast"]
     cfg["watch_urls"] = []
 
-header("STEP 3 OF 3  •  TELEGRAM", "Enter bot details for alerts")
+header("STEP 3 OF 4  •  CHECK INTERVAL", "Choose how often to check stock")
+print(f"{D}• 60  = 1 min   • 120 = 2 min{X}")
+print(f"{D}• 180 = 3 min   • 300 = 5 min (safer){X}\n")
+
+interval = ask_interval(current=180)
+cfg["poll_interval_seconds"] = interval
+cfg["jitter_seconds"] = calc_jitter(interval)
+
+header("STEP 4 OF 4  •  TELEGRAM", "Enter bot details for alerts")
 print(f"{D}1. @BotFather  -> /newbot -> Bot Token{X}")
 print(f"{D}   (Press Start inside your new bot){X}")
 print(f"{D}2. @userinfobot -> /start  -> User ID{X}\n")
@@ -572,7 +646,6 @@ cfg["alerts"]["telegram"].update({
     "chat_id": str(tg_chat),
 })
 cfg["alerts"]["termux"]["enabled"] = False
-cfg["poll_interval_seconds"] = 180
 
 cfg_path = Path("config.yaml")
 tmp_path = cfg_path.with_suffix(".tmp")
@@ -590,7 +663,7 @@ if urls:
         print(f"             {D}{i}. {short_url(u)}{X}")
 else:
     print(f"  {B}Mode     :{X} {C}All Hot Wheels (Die-cast){X}")
-print(f"  {B}Interval :{X} Every 3 minutes (180s)")
+print(f"  {B}Interval :{X} Every {format_interval(interval)}")
 print(f"  {B}Telegram :{X} {mask_token(tg_token)} | ID: {tg_chat}")
 print()
 print(f"{C}{'─' * (W + 2)}{X}")
