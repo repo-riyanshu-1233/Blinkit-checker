@@ -66,12 +66,12 @@ DEFAULTS = {
     "only_if_name_has": ["die cast", "diecast"],
     "watch_urls": [],
     "addresses": [],
-    "poll_interval_seconds": 180,
-    "jitter_seconds": 15,
-    "min_out_of_stock_minutes": 15,
-    "warmup_minutes": 10,
+    "poll_interval_seconds": 60,
+    "jitter_seconds": 6,
+    "min_out_of_stock_minutes": 0,
+    "warmup_minutes": 0,
     "gone_minutes": 180,
-    "failure_alert_threshold": 5,
+    "failure_alert_threshold": 1,
     "http_client": "auto",
     "request_timeout_seconds": 25,
     "raw_cookie": "",
@@ -121,9 +121,9 @@ def format_interval(seconds):
     return f"{seconds}s ({mins:.1f} min)"
 
 def calc_jitter(interval):
-    return min(20, max(5, interval // 12))
+    return min(15, max(3, interval // 10))
 
-def ask_interval(current=180):
+def ask_interval(current=60):
     while True:
         raw = input(f"{C}›{X} Interval in seconds {D}(default: {current}):{X} ").strip()
         if not raw:
@@ -131,10 +131,10 @@ def ask_interval(current=180):
         try:
             val = int(raw)
         except ValueError:
-            print(f"  {R}!{X} Enter a valid number (e.g. 120, 180, 300).")
+            print(f"  {R}!{X} Enter a valid number (e.g. 40, 60, 120).")
             continue
-        if val < 60:
-            print(f"  {R}!{X} Minimum allowed interval is 60 seconds.")
+        if val < 40:
+            print(f"  {R}!{X} Minimum allowed interval is 40 seconds.")
             continue
         return val
 
@@ -220,7 +220,7 @@ def show_status(cfg):
         loc = "Not set"
     tg = ((cfg.get("alerts") or {}).get("telegram") or {})
     tg_info = f"{mask_token(tg.get('bot_token'))} | ID: {tg.get('chat_id') or '?'}"
-    interval = int(cfg.get("poll_interval_seconds") or 180)
+    interval = int(cfg.get("poll_interval_seconds") or 60)
     urls = get_saved_urls(cfg)
     print(f"  {B}Location :{X} {loc}")
     print(f"  {B}Telegram :{X} {tg_info}")
@@ -368,10 +368,10 @@ while True:
 
     elif choice == "3":
         header("CHANGE CHECK INTERVAL", "Choose how often to check stock")
-        cur = int(cfg.get("poll_interval_seconds") or 180)
+        cur = int(cfg.get("poll_interval_seconds") or 60)
         print(f"  {B}Current :{X} {format_interval(cur)}\n")
-        print(f"{D}• 60  = 1 min   • 120 = 2 min{X}")
-        print(f"{D}• 180 = 3 min   • 300 = 5 min (safer){X}\n")
+        print(f"{D}• 40  = min     • 60  = 1 min{X}")
+        print(f"{D}• 120 = 2 min   • 180 = 3 min (safer){X}\n")
         new_int = ask_interval(current=cur)
         if new_int != cur:
             cfg["poll_interval_seconds"] = new_int
@@ -435,12 +435,12 @@ DEFAULTS = {
     "only_if_name_has": ["die cast", "diecast"],
     "watch_urls": [],
     "addresses": [],
-    "poll_interval_seconds": 180,
-    "jitter_seconds": 15,
-    "min_out_of_stock_minutes": 15,
-    "warmup_minutes": 10,
+    "poll_interval_seconds": 60,
+    "jitter_seconds": 6,
+    "min_out_of_stock_minutes": 0,
+    "warmup_minutes": 0,
     "gone_minutes": 180,
-    "failure_alert_threshold": 5,
+    "failure_alert_threshold": 1,
     "http_client": "auto",
     "request_timeout_seconds": 25,
     "raw_cookie": "",
@@ -495,7 +495,7 @@ def ask_float(prompt):
         except ValueError:
             print(f"  {R}!{X} Enter a valid number (e.g. 19.0760).")
 
-def ask_interval(current=180):
+def ask_interval(current=60):
     while True:
         raw = input(f"{C}›{X} Interval in seconds {D}(default: {current}):{X} ").strip()
         if not raw:
@@ -503,10 +503,10 @@ def ask_interval(current=180):
         try:
             val = int(raw)
         except ValueError:
-            print(f"  {R}!{X} Enter a valid number (e.g. 120, 180, 300).")
+            print(f"  {R}!{X} Enter a valid number (e.g. 40, 60, 120).")
             continue
-        if val < 60:
-            print(f"  {R}!{X} Minimum allowed interval is 60 seconds.")
+        if val < 40:
+            print(f"  {R}!{X} Minimum allowed interval is 40 seconds.")
             continue
         return val
 
@@ -517,7 +517,7 @@ def format_interval(seconds):
     return f"{seconds}s ({mins:.1f} min)"
 
 def calc_jitter(interval):
-    return min(20, max(5, interval // 12))
+    return min(15, max(3, interval // 10))
 
 def ask_nonempty(prompt):
     while True:
@@ -625,10 +625,10 @@ else:
     cfg["watch_urls"] = []
 
 header("STEP 3 OF 4  •  CHECK INTERVAL", "Choose how often to check stock")
-print(f"{D}• 60  = 1 min   • 120 = 2 min{X}")
-print(f"{D}• 180 = 3 min   • 300 = 5 min (safer){X}\n")
+print(f"{D}• 40  = min     • 60  = 1 min{X}")
+print(f"{D}• 120 = 2 min   • 180 = 3 min (safer){X}\n")
 
-interval = ask_interval(current=180)
+interval = ask_interval(current=60)
 cfg["poll_interval_seconds"] = interval
 cfg["jitter_seconds"] = calc_jitter(interval)
 
