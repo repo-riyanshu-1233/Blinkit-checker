@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""
-Blinkit Hot Wheels stock alert bot.
-
-Checks Blinkit for Hot Wheels at your delivery addresses and sends you an alert
-(Telegram / WhatsApp / phone call) when a car newly arrives or comes back in stock.
-All your personal settings live in config.yaml - see README.md.
-
-Usage:
-  python bot.py                 # run forever
-  python bot.py --once          # one check of every address, print results, exit
-  python bot.py --once --dump   # same, and save raw Blinkit responses to ./dumps
-  python bot.py --test-alert    # send a test alert on every enabled channel
-  python bot.py --show          # run with a visible browser window (debugging)
-  python bot.py --interval 120  # save & use a new poll interval (seconds)
-  python bot.py --set-interval  # interactively set poll interval in config.yaml
-"""
 import argparse
 import asyncio
 import json
@@ -44,7 +28,8 @@ STATE_FILE = HERE / "state.json"
 DUMP_DIR = HERE / "dumps"
 BLINKIT = "https://blinkit.com"
 
-MIN_INTERVAL_SECONDS = 30
+MIN_INTERVAL_SECONDS = 40
+DEFAULT_INTERVAL_SECONDS = 60
 BOLD = "\033[1m"
 DIM = "\033[2m"
 CYAN = "\033[36m"
@@ -95,7 +80,7 @@ def format_interval(seconds):
 
 
 def calc_jitter(interval):
-    return min(20, max(5, interval // 6))
+    return min(15, max(3, interval // 10))
 
 
 def _replace_yaml_scalar(text, key, value):
@@ -191,7 +176,7 @@ def _prompt_interval_sync(cfg, current_interval, wait_seconds, stop_event, is_ra
         try:
             new_val = int(raw)
         except ValueError:
-            print(f"  {RED}!{RESET} Enter a valid number in seconds (e.g. 90, 120, 300).", flush=True)
+            print(f"  {RED}!{RESET} Enter a valid number in seconds (e.g. 40, 60, 120).", flush=True)
             continue
         if new_val < MIN_INTERVAL_SECONDS:
             print(f"  {RED}!{RESET} Minimum allowed interval is {MIN_INTERVAL_SECONDS} seconds.", flush=True)
@@ -214,19 +199,17 @@ async def handle_rate_limit(cfg, settings, addr_name, err_msg, once=False):
         settings.last_prompt_at = now
         log.warning("[%s] Rate limit! Please increase time intervals. (%s)", addr_name, err_msg)
 
-        if not settings.rate_limit_alerted:
-            settings.rate_limit_alerted = True
-            send_alerts(
-                cfg,
-                "Blinkit Bot Rate Limit",
-                [
-                    "Rate limit! Please increase time intervals.",
-                    f"Address: {addr_name}",
-                    f"Current interval: {format_interval(settings.interval)}",
-                    f"Error: {err_msg}",
-                ],
-                call=False,
-            )
+        send_alerts(
+            cfg,
+            "Blinkit Bot Rate Limit",
+            [
+                "Rate limit! Please increase time intervals.",
+                f"Address: {addr_name}",
+                f"Current interval: {format_interval(settings.interval)}",
+                f"Error: {err_msg}",
+            ],
+            call=False,
+        )
 
         loop = asyncio.get_running_loop()
         new_interval, new_jitter, updated = await loop.run_in_executor(
@@ -244,7 +227,7 @@ async def handle_rate_limit(cfg, settings, addr_name, err_msg, once=False):
             settings.rate_limit_alerted = False
             cooldown = new_interval
         else:
-            cooldown = max(settings.interval, 300)
+            cooldown = max(settings.interval, 120)
         settings.cooldown_until = time.time() + cooldown
         if not once:
             log.info("All addresses paused for %ds (%s cooldown).", cooldown, "new interval" if updated else "rate-limit")
@@ -456,26 +439,88 @@ PRODUCT_PAGE_JS = r"""
 """
 
 
+def _extract_ld_json_stock(html):
+    name = ""
+    price = ""
+    in_stock = None
+    for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html or "", re.I | re.S):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            obj = stack.pop(0)
+            if isinstance(obj, dict):
+                otype = obj.get("@type")
+                types = otype if isinstance(otype, list) else [otype]
+                if any(str(t).lower() == "product" for t in types):
+                    if not name and obj.get("name"):
+                        name = str(obj["name"]).strip()
+                    offers = obj.get("offers")
+                    if isinstance(offers, list) and offers:
+                        offers = offers[0]
+                    if isinstance(offers, dict):
+                        if not price and offers.get("price") is not None:
+                            price = f"₹{offers['price']}"
+                        avail = str(offers.get("availability") or "").lower()
+                        if "instock" in avail:
+                            in_stock = True
+                        elif "outofstock" in avail or "soldout" in avail or "preorder" in avail:
+                            in_stock = False
+                graph = obj.get("@graph")
+                if isinstance(graph, list):
+                    stack.extend(graph)
+            elif isinstance(obj, list):
+                stack.extend(obj)
+    return name, price, in_stock
+
+
 def parse_html_product(html, url):
+    ld_name, ld_price, ld_stock = _extract_ld_json_stock(html)
     m_h1 = re.search(r"<h1[^>]*>(.*?)</h1>", html or "", re.I | re.S)
     name = re.sub(r"<[^>]+>", " ", m_h1.group(1)).strip() if m_h1 else ""
     name = re.sub(r"\s+", " ", name)
+    if not name and ld_name:
+        name = ld_name
     if not name:
         m_title = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
         if m_title:
             title = re.sub(r"\s*[-|]\s*blinkit.*$", "", re.sub(r"\s+", " ", m_title.group(1)).strip(), flags=re.I)
             if title and "access denied" not in title.lower():
                 name = title
-    text = re.sub(r"<[^>]+>", " ", html or " ")
+
+    clean_html = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", html or "", flags=re.I | re.S)
+    text = re.sub(r"<[^>]+>", " ", clean_html)
     text = re.sub(r"\s+", " ", text)
-    oos = bool(re.search(r"coming soon|out of stock|notify me|sold out|currently unavailable", text, re.I))
-    add = bool(re.search(r"add to cart|\bADD\b", text))
-    m_price = re.search(r"₹\s?\d[\d,]*", text)
-    price = m_price.group(0) if m_price else ""
+
+    start = text.lower().find(name.lower()) if name else -1
+    if start < 0:
+        start = 0
+    end = text.lower().find("why shop from blinkit", start)
+    if end < 0:
+        end = start + 800
+    seg = text[start:end]
+
+    in_stock = ld_stock
+    if in_stock is None:
+        oos = bool(re.search(r"coming soon|out of stock|notify me|sold out|currently unavailable", seg, re.I))
+        add = bool(re.search(r"add to cart|\bADD\b", seg))
+        in_stock = False if oos else (True if add else None)
+
+    price = ld_price
+    if not price:
+        m_price = re.search(r"₹\s?\d[\d,]*", seg)
+        price = m_price.group(0) if m_price else ""
+
     if not name:
         slug = re.search(r"/prn/([^/]+)/", url or "")
         name = slug.group(1).replace("-", " ").title() if slug else url
-    return {"name": name, "in_stock": False if oos else (True if add else None), "price": price}
+
+    return {"name": name, "in_stock": in_stock, "price": price}
 
 
 class Checker:
@@ -498,6 +543,7 @@ class Checker:
             ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-IN,en;q=0.9",
+            "Connection": "close",
             "lat": str(lat),
             "lon": str(lon),
         }
@@ -513,40 +559,50 @@ class Checker:
 
     def _fetch_http(self, url, lat, lon):
         headers = self._http_headers(lat, lon)
-        try:
-            r = requests.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
-            if r.status_code in BLOCK_STATUSES:
-                raise RateLimitError(f"HTTP {r.status_code} on {url[:100]}")
-            r.raise_for_status()
-            return r.text
-        except RateLimitError:
-            raise
-        except Exception as req_err:
+        last_err = None
+
+        for attempt in (1, 2, 3):
             try:
-                res = subprocess.run(
-                    [
-                        "curl", "-sL", "--max-time", str(self.timeout),
-                        "-w", "\n%{http_code}",
-                        "-H", f"User-Agent: {headers['User-Agent']}",
-                        "-H", f"Cookie: {headers['Cookie']}",
-                        "-H", f"lat: {lat}",
-                        "-H", f"lon: {lon}",
-                        url,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                out = res.stdout or ""
-                code_str, _, body = out.rpartition("\n")
-                status = int(code_str.strip()) if code_str.strip().isdigit() else 200
-                if status in BLOCK_STATUSES:
-                    raise RateLimitError(f"HTTP {status} via curl on {url[:100]}")
-                return body
+                with requests.Session() as sess:
+                    r = sess.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+                if r.status_code in BLOCK_STATUSES:
+                    raise RateLimitError(f"HTTP {r.status_code} on {url[:100]}")
+                r.raise_for_status()
+                return r.text
             except RateLimitError:
                 raise
-            except Exception as curl_err:
-                raise RuntimeError(f"HTTP fetch failed ({req_err}; curl: {curl_err})") from req_err
+            except Exception as e:
+                last_err = e
+                time.sleep(1.5 * attempt)
+
+        try:
+            res = subprocess.run(
+                [
+                    "curl", "-sS", "-L", "--http1.1", "--tlsv1.2",
+                    "--retry", "1", "--retry-delay", "1",
+                    "--max-time", str(self.timeout),
+                    "-w", "\n%{http_code}",
+                    "-H", f"User-Agent: {headers['User-Agent']}",
+                    "-H", f"Cookie: {headers['Cookie']}",
+                    "-H", "Connection: close",
+                    "-H", f"lat: {lat}",
+                    "-H", f"lon: {lon}",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = res.stdout or ""
+            code_str, _, body = out.rpartition("\n")
+            status = int(code_str.strip()) if code_str.strip().isdigit() else 200
+            if status in BLOCK_STATUSES:
+                raise RateLimitError(f"HTTP {status} via curl on {url[:100]}")
+            return body
+        except RateLimitError:
+            raise
+        except Exception as curl_err:
+            raise RuntimeError(f"HTTP fetch failed ({last_err}; curl: {curl_err})") from last_err
 
     async def start(self):
         if self.use_http_fallback:
@@ -826,19 +882,19 @@ def clean_products(cfg, prods):
 
 def decide_alerts(cfg, state, name, prods, in_stock_now, now):
     gone = float(cfg.get("gone_minutes", 180)) * 60
-    warmup = float(cfg.get("warmup_minutes", 10)) * 60
-    min_oos = float(cfg.get("min_out_of_stock_minutes", 15)) * 60
+    warmup = float(cfg.get("warmup_minutes", 0)) * 60
+    min_oos = float(cfg.get("min_out_of_stock_minutes", 0)) * 60
     dip_ratio = float(cfg.get("store_dip_ratio", 0.6))
     s = state.get(name)
     if not isinstance(s, dict) or "cars" not in s:
         s = state[name] = {"cars": {}}
     cars = s["cars"]
     last = s.get("last_check")
-    if last is None or now - last > 20 * 60:
+    if warmup > 0 and (last is None or now - last > 20 * 60):
         s["warm_until"] = now + warmup
         log.info("[%s] learning what's normally in stock for %d min, no alerts until then",
                  name, warmup // 60)
-    warming = now < s.get("warm_until", 0)
+    warming = warmup > 0 and now < s.get("warm_until", 0)
     s["last_check"] = now
 
     n_in = len(in_stock_now)
@@ -947,12 +1003,18 @@ async def watch_address(cfg, checker, state, addr, once, settings, start_delay):
         except Exception as e:
             failures += 1
             log.error("[%s] check failed: %s", name, e)
-            if failures == 10:
-                send_alerts(cfg, f"Hot Wheels bot: 10 checks in a row failed at {name}",
-                            ["Blinkit may be blocking the bot. Check the logs."], call=False)
+            send_alerts(
+                cfg,
+                f"Blinkit Bot Fetch Error at {name} (#{failures})",
+                [
+                    f"Interval: {format_interval(settings.interval)}",
+                    f"Error: {str(e)[:400]}",
+                ],
+                call=False,
+            )
             if once:
                 return
-            await asyncio.sleep(settings.interval + random.uniform(0, settings.jitter))
+            await asyncio.sleep(min(settings.interval, MIN_INTERVAL_SECONDS) + random.uniform(0, settings.jitter))
             continue
 
         in_stock_now = {k: p for k, p in prods.items()
@@ -984,7 +1046,7 @@ async def run(cfg, once=False, headless=True, dump=False):
     checker = Checker(cfg, headless=headless, dump=dump)
     await checker.start()
     state = load_state()
-    interval = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+    interval = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", DEFAULT_INTERVAL_SECONDS)))
     raw_jitter = cfg.get("jitter_seconds")
     jitter = int(raw_jitter) if raw_jitter is not None else calc_jitter(interval)
     settings = RuntimeSettings(interval, jitter)
@@ -1003,10 +1065,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dump", action="store_true")
-    ap.add_argument("--show", action="store_true", help="show the browser window")
+    ap.add_argument("--show", action="store_true")
     ap.add_argument("--test-alert", action="store_true")
-    ap.add_argument("--interval", type=int, help="save and use a new poll interval in seconds (min 30)")
-    ap.add_argument("--set-interval", action="store_true", help="interactively set poll interval in config.yaml and exit")
+    ap.add_argument("--interval", type=int)
+    ap.add_argument("--set-interval", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         handlers=[logging.StreamHandler(), logging.FileHandler(HERE / "bot.log")])
@@ -1020,11 +1082,11 @@ def main():
             asyncio.run(run(cfg, once=False, headless=not args.show, dump=args.dump))
             return
     if args.set_interval:
-        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", DEFAULT_INTERVAL_SECONDS)))
         _prompt_interval_sync(cfg, cur, wait_seconds=None, stop_event=threading.Event(), is_rate_limit=False)
         return
     if args.test_alert:
-        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", 45)))
+        cur = max(MIN_INTERVAL_SECONDS, int(cfg.get("poll_interval_seconds", DEFAULT_INTERVAL_SECONDS)))
         send_alerts(cfg, "Test alert from your Hot Wheels bot",
                     [f"If you got this, alerts work. Interval: {format_interval(cur)}"])
         return
